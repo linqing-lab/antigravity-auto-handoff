@@ -24,6 +24,9 @@
     "mode": "cold_block",
     "require_cache_miss": true,
     "cache_hit_threshold": 0.30,
+    "tag_cold_titles": true,
+    "cold_title_prefix": "🧊 ",
+    "tag_sync_interval_minutes": 30,
     "min_idle_minutes": {
       "gemini": 30,
       "claude": 8,

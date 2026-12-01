@@ -1,9 +1,9 @@
 ---
 name: auto-handoff
-description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗防烧额已触发] / [AUTO-HANDOFF 静默收尾] 钩子指令，或用户主动要求「交接开新窗 / 窗口太长了换新窗 / 趁热封箱 / 救援冷窗 / 扫一下我的冷窗 / 离线救援冷窗 / 开启或关闭冷窗拦截 / 查看或修改自动交接配置与档位（Pro/5x/20x）」时使用。支持无损交接建新窗（延迟安全归档防打断打字）、冷窗 0-Token 拦截与免 ID 一键带字续聊、0-Token 冷窗雷达与实时配置管理。
+description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗防烧额已触发] / [AUTO-HANDOFF 静默收尾] / [AUTO-HANDOFF 静默冷窗打标] 钩子指令，或用户主动要求「交接开新窗 / 窗口太长了换新窗 / 趁热封箱 / 救援冷窗 / 扫一下我的冷窗 / 给冷窗加冰块标记 / 清理冷窗标记 / 离线救援冷窗 / 开启或关闭冷窗拦截 / 查看或修改自动交接配置与档位（Pro/5x/20x）」时使用。支持无损交接建新窗（延迟安全归档防打断打字）、冷窗 🧊 标题前缀自动打标与 0-Token 扣费前秒拦、免 ID 一键带字续聊与实时配置管理。
 ---
 
-# 自动长窗交接、冷窗 0-Token 拦截与安全归档规程（Auto-Handoff v1.2.0）
+# 自动长窗交接、🧊 冷窗打标与 0-Token 拦截规程（Auto-Handoff v1.2.1）
 
 ## 适用场景
 1. **自动触发（硬红线 / 半凉缓存失效）**：`Stop` 钩子注入 `[AUTO-HANDOFF 硬红线已触发]` 或 `[AUTO-HANDOFF 冷窗防烧额已触发]` 指令。
@@ -61,12 +61,15 @@ description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗�
    *(Windows 使用 `python -X utf8`)*
    - 脚本会自动读取 `latest_blocked.json` 中的冷窗 ID 与**用户刚才被拦下的那段原话**，在原项目/同模型下创建干净新窗（直塞脱水精华与用户原话，让新窗直接开始回答刚才的问题）并**立即自动归档旧冷窗**；
    - 拿到 `markdown_link` 后，用 2 行简短中文给出直达链接，告知旧冷窗已归档且新窗已带着刚才的话开始处理。
-2. **扫一下本机高危冷窗（0 Token）**：
+2. **扫一下本机高危冷窗并自动补标 `🧊 ` 前缀（0 Token）**：
    ```bash
    python3 "<插件目录>/scripts/cold_rescue.py" scan
    ```
    整理为简洁表格（标题、短 ID、体积、闲置时长、风险等级）供用户挑选。
-3. **指定任意旧冷窗离线搬家**：
+3. **手动给所有高危冷窗加/摘 `🧊 ` 侧边栏标题前缀**：
+   - 自动加标（恢复热聊的自动摘标）：`python3 "<插件目录>/scripts/cold_rescue.py" tag`
+   - 一键摘除全部 `🧊 ` 前缀：`python3 "<插件目录>/scripts/cold_rescue.py" tag --clean`
+4. **指定任意旧冷窗离线搬家**：
    ```bash
    python3 "<插件目录>/scripts/cold_rescue.py" rescue --conv <完整ID或8位前缀>
    ```

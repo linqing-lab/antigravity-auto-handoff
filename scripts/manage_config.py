@@ -109,6 +109,9 @@ def cmd_set(args: argparse.Namespace) -> int:
     if args.idle_require_miss is not None:
         cfg["idle_handoff"]["require_cache_miss"] = args.idle_require_miss == "true"
         changed.append(f"idle_handoff.require_cache_miss={cfg['idle_handoff']['require_cache_miss']}")
+    if args.tag_cold_titles is not None:
+        cfg["idle_handoff"]["tag_cold_titles"] = args.tag_cold_titles == "true"
+        changed.append(f"idle_handoff.tag_cold_titles={cfg['idle_handoff']['tag_cold_titles']}")
     if args.idle_gemini_min:
         cfg["idle_handoff"]["min_idle_minutes"]["gemini"] = int(args.idle_gemini_min)
         cfg["preset"] = "custom"
@@ -155,6 +158,7 @@ def main() -> int:
     p_set.add_argument("--idle-enabled", choices=["true", "false"])
     p_set.add_argument("--idle-mode", choices=["after_warmup", "remind_only", "cold_block"])
     p_set.add_argument("--idle-require-miss", choices=["true", "false"])
+    p_set.add_argument("--tag-cold-titles", choices=["true", "false"])
     p_set.add_argument("--idle-gemini-min", type=int)
     p_set.add_argument("--idle-claude-min", type=int)
 

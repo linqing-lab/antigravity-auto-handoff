@@ -1,9 +1,9 @@
-# Auto-Handoff · Antigravity 自动长窗交接与冷窗 0-Token 防烧额插件 (v1.2.0)
+# Auto-Handoff · Antigravity 自动长窗交接与 🧊 冷窗 0-Token 防烧额插件 (v1.2.1)
 
 **中文文档** | [English](./README_EN.md)
 
 > 一款专为 **Google Antigravity** 打造的轻量化上下文护航插件：
-> **长对话自动整理交接包 → 直塞全文 1 步创建同项目干净新窗口 → 切窗后静默自动归档旧窗（绝不打断打字）**，默认开启 **冷窗扣费前 0-Token 防暴击拦截（极简 2 行提醒 + 免输 ID 四字带字续聊）**、**0-Token 冷窗雷达** 与 **Pro / 5x / 20x 三档一键预设**。
+> **长对话自动整理交接包 → 直塞全文 1 步创建同项目干净新窗口 → 切窗后静默自动归档旧窗（绝不打断打字）**，内置 **侧边栏冷窗 `🧊 ` 标题前缀自动打标**、**默认冷窗扣费前 0-Token 秒拦（2 行短提醒 + 四字带字续聊）**、**0-Token 冷窗雷达** 与 **Pro / 5x / 20x 三档一键预设**。
 >
 > 纯 Python 3.9+ 标准库实现，**零第三方依赖、零联网、零隐私上传**，支持 Windows / macOS / Linux。
 
@@ -63,7 +63,7 @@
 
 **环境要求**：本机已安装 **Python 3.9+**（无需安装任何 pip 第三方库）。
 
-> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.0.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
+> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.1.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
 
 ### Windows 用户
 1. 解压压缩包到任意文件夹；

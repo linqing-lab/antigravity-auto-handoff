@@ -37,9 +37,11 @@ from common import (  # noqa: E402
     load_pending_archives,
     load_state,
     parse_iso_timestamp,
+    read_latest_user_input_step,
     read_tail_planner_responses,
     remove_pending_archive,
     save_state,
+    strip_cold_prefix,
 )
 
 
@@ -70,11 +72,11 @@ def detect_latest_model(conv_id: str) -> str:
 
 
 def build_next_title(old_title: str, old_summary: str) -> str:
-    """根据旧窗口标题自动生成清晰的接力递增标题。"""
-    base = (old_title or "").strip()
+    """根据旧窗口标题自动生成清晰的接力递增标题（自动剥离旧窗的 🧊 冷窗前缀）。"""
+    base = strip_cold_prefix(old_title or "")
     if not base:
         first_line = (old_summary or "").strip().splitlines()[0] if (old_summary or "").strip() else ""
-        base = first_line[:24].strip() if first_line else f"接力会话 {datetime.datetime.now().strftime('%m-%d %H:%M')}"
+        base = strip_cold_prefix(first_line)[:24].strip() if first_line else f"接力会话 {datetime.datetime.now().strftime('%m-%d %H:%M')}"
 
     base = re.sub(r"\s*\[已交接\]\s*$", "", base).strip()
     m = re.search(r"^(.*?)\s*·\s*接力\s*#(\d+)$", base)
@@ -189,8 +191,9 @@ def mark_state_done(
     new_title: str,
     old_title: str = "",
     archived_done: bool = False,
+    last_user_step: int | None = None,
 ) -> None:
-    """更新防重入状态文件，锁定旧窗口不再重复触发交接，并记录新窗指向。"""
+    """更新防重入状态文件，锁定旧窗口不再重复触发交接，并记录新窗指向与最后用户步号。"""
     if not old_conv_id:
         return
     state = load_state(old_conv_id)
@@ -200,7 +203,10 @@ def mark_state_done(
     state["new_conversation_id"] = new_conv_id
     state["new_title"] = new_title
     if old_title:
-        state["old_title"] = old_title
+        state["old_title"] = strip_cold_prefix(old_title)
+    if last_user_step is None:
+        last_user_step = read_latest_user_input_step(find_transcript_path(old_conv_id))
+    state["handoff_last_user_step"] = int(last_user_step or 0)
     state["handed_off_at"] = datetime.datetime.now().isoformat()
     state.pop("pending_idle_check", None)
     save_state(old_conv_id, state)
@@ -240,6 +246,15 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": "缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN"}, ensure_ascii=False))
             return 1
         res = flush_pending_archives(addr, csrf, target_cid=args.target.strip(), skip_cid=old_cid)
+        # 顺手同步一次高危冷窗 🧊 标题前缀（仅操作未打标的新冷窗，0.2 秒内静默完成）
+        try:
+            cfg_now = load_config()
+            if (cfg_now.get("idle_handoff") or {}).get("tag_cold_titles", True):
+                import cold_rescue  # noqa: E402
+
+                res["tag_sync"] = cold_rescue.sync_cold_title_prefixes()
+        except Exception:
+            pass
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 

@@ -47,10 +47,13 @@ from common import (  # noqa: E402
     load_latest_blocked,
     load_pending_archives,
     load_state,
+    load_tag_sync_meta,
     parse_iso_timestamp,
     read_tail_planner_responses,
     remove_pending_archive,
     save_state,
+    save_tag_sync_meta,
+    strip_cold_prefix,
 )
 from handoff_create import archive_conversation, build_next_title, call_rpc  # noqa: E402
 
@@ -111,12 +114,25 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
                 candidates[cid] = tp
 
     findings: list[dict[str, Any]] = []
+    min_block_all = min([float(v) for v in block_idle_map.values()] or [12.0])
+    min_idle_all = min([float(v) for v in min_idle_map.values()] or [6.0])
     for cid, tp in candidates.items():
         if cid == current_cid or cid in pending_archives:
             continue
         state = load_state(cid)
         if state.get("handoff_done"):
             continue
+        # 无 RPC 的纯本地快扫时，用文件 mtime 提前剪枝过热或过旧（>14天古早归档）目录，毫秒级完成
+        if not use_rpc_filter and not include_all_idle and not os.environ.get("AUTO_HANDOFF_NOW_ISO"):
+            try:
+                mtime_utc = datetime.datetime.fromtimestamp(tp.stat().st_mtime, tz=datetime.timezone.utc)
+                approx_idle = (now_utc - mtime_utc).total_seconds() / 60.0
+                if approx_idle < max(min_idle_all - 1.0, 0.0) and approx_idle < min_block_all:
+                    continue
+                if approx_idle > 14 * 24 * 60:
+                    continue
+            except Exception:
+                pass
         if is_transcript_subagent(str(tp)) is True:
             continue
 
@@ -190,6 +206,132 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
         "preset": cfg.get("preset", "5x"),
         "count": len(findings),
         "cold_windows": findings,
+    }
+
+
+def sync_cold_title_prefixes(clean_all: bool = False, dry_run: bool = False) -> dict[str, Any]:
+    """
+    0 Token 自动维护侧边栏冷窗标题前缀（默认 `🧊 `）：
+    - 必凉高危（HIGH）且未归档的旧窗：自动在标题前加上 `🧊 `，侧边栏一眼可辨；
+    - 之前被贴标但已恢复热聊的窗口（或 clean_all=True）：自动剥离 `🧊 ` 还原干净标题；
+    - 跳过当前活跃窗口与排队待归档窗口，绝不打断正在聊天的界面。
+    """
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+    if not dry_run and not (addr and csrf):
+        return {"ok": False, "error": "缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN"}
+
+    cfg = load_config()
+    idle_cfg = cfg.get("idle_handoff") or {}
+    prefix = str(idle_cfg.get("cold_title_prefix") or "🧊 ")
+    min_idle_map = idle_cfg.get("min_idle_minutes") or {}
+    block_idle_map = idle_cfg.get("cold_block_min_idle_minutes") or {}
+    min_tok_map = idle_cfg.get("min_tokens") or {}
+    now_utc = get_now_utc()
+    current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    pending_archives = load_pending_archives()
+
+    rpc_map = list_active_conversations_via_rpc()
+    tagged: list[dict[str, str]] = []
+    untagged: list[dict[str, str]] = []
+    already_tagged_ids: list[str] = []
+    errors: dict[str, str] = {}
+
+    for cid, conv_obj in rpc_map.items():
+        ann = conv_obj.get("annotations") or {}
+        st_obj = conv_obj.get("state") or {}
+        if ann.get("archived"):
+            continue
+        raw_title = str(ann.get("title") or st_obj.get("summary") or "").strip().splitlines()[0] if (ann.get("title") or st_obj.get("summary")) else ""
+        if not raw_title:
+            continue
+        has_prefix = raw_title.startswith(prefix) or raw_title.startswith("🧊")
+        clean_title = strip_cold_prefix(raw_title, prefix)
+
+        if clean_all:
+            if has_prefix and clean_title:
+                if not dry_run:
+                    try:
+                        call_rpc(addr, csrf, "UpdateConversation", {"conversationId": cid, "annotations": {"title": clean_title}})
+                        untagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": clean_title})
+                    except Exception as e:
+                        errors[cid] = str(e)
+                else:
+                    untagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": clean_title})
+            continue
+
+        if cid == current_cid or cid in pending_archives:
+            continue
+        state = load_state(cid)
+        if state.get("handoff_done"):
+            continue
+
+        tp = find_transcript_path(cid)
+        if not tp or is_transcript_subagent(tp) is True:
+            continue
+        records = read_tail_planner_responses(tp)
+        if not records:
+            continue
+        latest = records[-1]
+        ctx_tokens = int(latest["context_tokens"])
+        model_str = str(latest["model"] or "")
+        latest_ts = parse_iso_timestamp(str(latest.get("timestamp") or ""))
+        if not latest_ts:
+            continue
+
+        idle_min = max(0.0, (now_utc - latest_ts).total_seconds() / 60.0)
+        family, _ = classify_model_family(model_str)
+        min_idle = float(min_idle_map.get(family, min_idle_map.get("default", 25)))
+        block_idle = float(block_idle_map.get(family, block_idle_map.get("default", 45)))
+        min_tok = int(min_tok_map.get(family, min_tok_map.get("default", 80000)))
+
+        is_high_cold = (ctx_tokens >= min_tok and idle_min >= block_idle)
+        is_warm_again = (idle_min < min_idle)
+
+        if is_high_cold:
+            if has_prefix:
+                already_tagged_ids.append(cid)
+            else:
+                new_title = f"{prefix}{clean_title}"
+                if not dry_run:
+                    try:
+                        call_rpc(addr, csrf, "UpdateConversation", {"conversationId": cid, "annotations": {"title": new_title}})
+                        tagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": new_title})
+                        already_tagged_ids.append(cid)
+                    except Exception as e:
+                        errors[cid] = str(e)
+                else:
+                    tagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": new_title})
+                    already_tagged_ids.append(cid)
+        elif is_warm_again and has_prefix and clean_title:
+            if not dry_run:
+                try:
+                    call_rpc(addr, csrf, "UpdateConversation", {"conversationId": cid, "annotations": {"title": clean_title}})
+                    untagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": clean_title})
+                except Exception as e:
+                    errors[cid] = str(e)
+            else:
+                untagged.append({"conversation_id": cid, "old_title": raw_title, "new_title": clean_title})
+
+    if not dry_run:
+        save_tag_sync_meta(
+            {
+                "last_synced_at": now_utc.isoformat(),
+                "tagged_ids": sorted(set(already_tagged_ids)),
+            }
+        )
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "clean_all": clean_all,
+        "prefix": prefix,
+        "tagged_count": len(tagged),
+        "tagged": tagged,
+        "untagged_count": len(untagged),
+        "untagged": untagged,
+        "already_tagged_count": len(already_tagged_ids),
+        "errors": errors,
     }
 
 
@@ -535,9 +677,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Auto-Handoff 冷窗雷达与 0-Token 离线榨汁救援工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_scan = sub.add_parser("scan", help="0 Token 扫描本机全部未归档冷窗")
+    p_scan = sub.add_parser("scan", help="0 Token 扫描本机全部未归档冷窗（并按配置自动补标 🧊 前缀）")
     p_scan.add_argument("--limit", type=int, default=20)
     p_scan.add_argument("--all", action="store_true", help="列出全部 >=40K 的未归档窗口（含未超闲置线的热窗）")
+    p_scan.add_argument("--no-tag", action="store_true", help="本次扫描不修改冷窗标题前缀")
+
+    p_tag = sub.add_parser("tag", help="给所有必凉高危冷窗自动加 🧊 标题前缀（恢复活跃自动摘标）")
+    p_tag.add_argument("--clean", action="store_true", help="一键摘除所有窗口的 🧊 冷窗前缀")
+    p_tag.add_argument("--dry-run", action="store_true", help="仅预览将要加标/摘标的窗口，不实际改名")
 
     sub.add_parser("latest", help="查看最近一次被拦截的冷窗与暂存的用户原话")
 
@@ -559,6 +706,16 @@ def main() -> int:
     try:
         if args.cmd == "scan":
             res = scan_cold_windows(limit=args.limit, include_all_idle=args.all)
+            cfg = load_config()
+            if (
+                not args.no_tag
+                and (cfg.get("idle_handoff") or {}).get("tag_cold_titles", True)
+                and os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+                and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+            ):
+                res["tag_sync"] = sync_cold_title_prefixes()
+        elif args.cmd == "tag":
+            res = sync_cold_title_prefixes(clean_all=args.clean, dry_run=args.dry_run)
         elif args.cmd == "latest":
             rec = load_latest_blocked()
             res = {"ok": True, "has_latest": bool(rec), "latest": rec}

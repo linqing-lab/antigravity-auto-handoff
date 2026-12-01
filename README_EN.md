@@ -1,4 +1,4 @@
-# Auto-Handoff · Context Handoff, 0-Token Cold-Window Blocking & Safe Deferred Archiving for Google Antigravity (v1.2.0)
+# Auto-Handoff · Context Handoff, 🧊 Cold-Title Tagging, 0-Token Blocking & Deferred Archiving for Google Antigravity (v1.2.1)
 
 [中文文档](./README.md) | **English**
 
@@ -61,7 +61,7 @@ Telemetry across 934 real idle gaps shows Gemini cache miss rates jump from `3%`
 
 **Requirement**: **Python 3.9+** (no `pip install` needed).
 
-> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.0.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
+> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.1.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
 > ```bash
 > git clone https://github.com/linqing-lab/antigravity-auto-handoff.git
 > ```

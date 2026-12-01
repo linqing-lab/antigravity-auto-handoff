@@ -23,7 +23,7 @@ PLUGIN_ROOT = pathlib.Path(
 
 TAIL_READ_BYTES = 262144  # 仅读取 transcript 尾部 256 KB，确保毫秒级响应
 
-# 针对不同订阅档位的三套推荐预设（v1.2.0：默认开启 cold_block 冷窗扣费前拦截 + 延迟安全归档）
+# 针对不同订阅档位的三套推荐预设（v1.2.1：默认开启 cold_block 扣费前拦截 + 延迟安全归档 + 冷窗 🧊 标题前缀）
 PRESETS: dict[str, dict[str, Any]] = {
     "pro": {
         "label": "Pro 极致省额档（卡在 200K 阶梯红线内，力保小额度池）",
@@ -38,6 +38,9 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
+            "tag_cold_titles": True,
+            "cold_title_prefix": "🧊 ",
+            "tag_sync_interval_minutes": 30,
             "min_idle_minutes": {"gemini": 25, "claude": 6, "default": 20},
             "cold_block_min_idle_minutes": {"gemini": 45, "claude": 12, "default": 35},
             "min_tokens": {"gemini": 80000, "claude": 50000, "default": 65000},
@@ -56,6 +59,9 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
+            "tag_cold_titles": True,
+            "cold_title_prefix": "🧊 ",
+            "tag_sync_interval_minutes": 30,
             "min_idle_minutes": {"gemini": 30, "claude": 8, "default": 25},
             "cold_block_min_idle_minutes": {"gemini": 60, "claude": 15, "default": 45},
             "min_tokens": {"gemini": 100000, "claude": 60000, "default": 80000},
@@ -74,6 +80,9 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
+            "tag_cold_titles": True,
+            "cold_title_prefix": "🧊 ",
+            "tag_sync_interval_minutes": 30,
             "min_idle_minutes": {"gemini": 30, "claude": 10, "default": 25},
             "cold_block_min_idle_minutes": {"gemini": 60, "claude": 15, "default": 45},
             "min_tokens": {"gemini": 150000, "claude": 80000, "default": 120000},
@@ -121,6 +130,77 @@ def get_pending_archives_path() -> pathlib.Path:
 
 def get_latest_blocked_path() -> pathlib.Path:
     return get_data_dir() / "latest_blocked.json"
+
+
+def get_tag_sync_meta_path() -> pathlib.Path:
+    return get_data_dir() / "tag_sync_meta.json"
+
+
+def load_tag_sync_meta() -> dict[str, Any]:
+    p = get_tag_sync_meta_path()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        log_line(f"load_tag_sync_meta error: {e}")
+    return {}
+
+
+def save_tag_sync_meta(meta: dict[str, Any]) -> None:
+    try:
+        _write_json_atomic(get_tag_sync_meta_path(), meta)
+    except Exception as e:
+        log_line(f"save_tag_sync_meta error: {e}")
+
+
+def strip_cold_prefix(title: str, prefix: str = "🧊 ") -> str:
+    """剥离标题开头可能存在的冷窗冰块前缀（防重复叠加，建新窗时自动还原干净标题）。"""
+    s = (title or "").strip()
+    pref = prefix or "🧊 "
+    pref_bare = pref.strip()
+    while s:
+        if pref and s.startswith(pref):
+            s = s[len(pref):].lstrip()
+        elif pref_bare and s.startswith(pref_bare):
+            s = s[len(pref_bare):].lstrip()
+        elif s.startswith("🧊"):
+            s = s[1:].lstrip()
+        else:
+            break
+    return s
+
+
+def read_latest_user_input_step(transcript_path: str) -> int:
+    """从 transcript.jsonl 尾部 256 KB 提取最后一条真实 USER_INPUT 的 step_index。"""
+    if not transcript_path:
+        return 0
+    p = pathlib.Path(transcript_path)
+    if not p.exists() or not p.is_file():
+        return 0
+    latest_step = 0
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > TAIL_READ_BYTES:
+                f.seek(size - TAIL_READ_BYTES)
+                f.readline()
+            chunk = f.read().decode("utf-8", errors="ignore")
+        for raw in chunk.splitlines():
+            if '"USER_INPUT"' not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if obj.get("type") == "USER_INPUT" and str(obj.get("source") or "") != "SYSTEM":
+                step = int(obj.get("step_index") or 0)
+                if step >= latest_step:
+                    latest_step = step
+    except Exception as e:
+        log_line(f"read_latest_user_input_step error: {e}")
+    return latest_step
 
 
 def _write_json_atomic(path: pathlib.Path, obj: Any) -> None:

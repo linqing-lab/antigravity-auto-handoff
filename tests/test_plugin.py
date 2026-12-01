@@ -42,10 +42,16 @@ def write_transcript(path: pathlib.Path, first_line: dict, planner_steps: list[d
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_hook(payload: dict, data_dir: pathlib.Path, now_iso: str = "") -> dict:
+def run_hook(payload: dict, data_dir: pathlib.Path, now_iso: str = "", brain_dir: pathlib.Path | None = None) -> dict:
     env = os.environ.copy()
     env["PLUGIN_ROOT"] = str(PLUGIN_DIR)
     env["AUTO_HANDOFF_DATA_DIR"] = str(data_dir)
+    if brain_dir is not None:
+        env["AUTO_HANDOFF_BRAIN_DIR"] = str(brain_dir)
+    else:
+        empty_brain = data_dir / "_sandbox_brain"
+        empty_brain.mkdir(parents=True, exist_ok=True)
+        env["AUTO_HANDOFF_BRAIN_DIR"] = str(empty_brain)
     env.pop("ANTIGRAVITY_LS_ADDRESS", None)
     env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
     if now_iso:
@@ -284,6 +290,8 @@ class AutoHandoffPluginTests(unittest.TestCase):
     def test_06_handoff_title_and_dry_run(self) -> None:
         self.assertEqual(handoff_create.build_next_title("前端重构", ""), "前端重构 · 接力 #2")
         self.assertEqual(handoff_create.build_next_title("前端重构 · 接力 #2", ""), "前端重构 · 接力 #3")
+        self.assertEqual(handoff_create.build_next_title("🧊 前端重构", ""), "前端重构 · 接力 #2")
+        self.assertEqual(common.strip_cold_prefix("🧊 🧊 烟草海淘对比"), "烟草海淘对比")
 
         payload_md = self.root / "payload.md"
         payload_md.write_text("# 交接包\n测试内容\n", encoding="utf-8")
@@ -395,15 +403,13 @@ class AutoHandoffPluginTests(unittest.TestCase):
             "hookEventName": "PreInvocation",
             "lastUserInput": "帮我继续改下一接口并加上限流",
         }
-        # 第 1 次发消息（闲置 2 小时 >= 60 分钟）：0-Token 拦截 + 极简 2 行 user_markdown + 自动存字到 latest_blocked.json
+        # 第 1 次发消息（闲置 2 小时 >= 60 分钟）：0-Token 拦截 + 官方 errorMessage 极简 2 行 + 自动存字到 latest_blocked.json
         r1 = run_hook(payload, self.data_dir, "2026-12-01T10:00:00Z")
         self.assertEqual(r1.get("terminationBehavior"), "terminate")
-        sys_step = r1["injectSteps"][0]["systemMessage"]
-        self.assertEqual(sys_step["systemMessage"], "")
-        md_msg = sys_step["metadata"]["user_markdown"]
-        self.assertEqual(len(md_msg.splitlines()), 2)
-        self.assertIn("冷窗防暴击拦截", md_msg)
-        self.assertIn("救援冷窗", md_msg)
+        err_msg = r1["injectSteps"][0]["errorMessage"]["userMessage"]
+        self.assertEqual(len(err_msg.splitlines()), 2)
+        self.assertIn("冷窗拦截", err_msg)
+        self.assertIn("救援冷窗", err_msg)
 
         # 验证 cold_rescue.py rescue --latest --dry-run 自动识别被拦冷窗并带走用户原话
         env = os.environ.copy()
@@ -431,22 +437,22 @@ class AutoHandoffPluginTests(unittest.TestCase):
 
         # 模拟旧窗已完成交接（deferred 模式暂未归档）并登记了新窗的 pending_archive_parent
         old_tp = self.root / "old_transcript.jsonl"
-        write_transcript(
-            old_tp,
-            {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
-            [{"model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 320000, "output_tokens": 600, "step_index": 30, "timestamp": "2026-12-01T10:00:00Z"}],
-        )
+        old_lines = [
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 29}, ensure_ascii=False),
+            json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 320000, "output_tokens": 600, "step_index": 30, "timestamp": "2026-12-01T10:00:00Z"}, ensure_ascii=False),
+        ]
+        old_tp.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
         new_tp = self.root / "new_transcript.jsonl"
         write_transcript(
             new_tp,
-            {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1},
             [{"model": "gemini-4-neon-xhigh", "input_tokens": 18000, "cache_read_tokens": 0, "output_tokens": 300, "step_index": 2, "timestamp": "2026-12-01T10:00:20Z"}],
         )
 
         old_env = os.environ.get("AUTO_HANDOFF_DATA_DIR")
         os.environ["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
         try:
-            handoff_create.mark_state_done(old_cid, new_cid, "系统维护 · 接力 #2", old_title="系统维护", archived_done=False)
+            handoff_create.mark_state_done(old_cid, new_cid, "系统维护 · 接力 #2", old_title="系统维护", archived_done=False, last_user_step=29)
             handoff_create.mark_new_window_parent(new_cid, old_cid, "系统维护")
             common.enqueue_pending_archive(old_cid, new_cid, "系统维护 · 接力 #2")
         finally:
@@ -455,7 +461,22 @@ class AutoHandoffPluginTests(unittest.TestCase):
             else:
                 os.environ["AUTO_HANDOFF_DATA_DIR"] = old_env
 
-        # 10A: 过渡期用户手快在旧窗按了回车 -> 0-Token 拦截并暂存原话，给出 2 行可点击新窗链接
+        # 10A-0: 交接完成当轮汇报尾步（无更新 USER_INPUT）绝不误拦
+        r_tail = run_hook(
+            {
+                "conversationId": old_cid,
+                "transcriptPath": str(old_tp),
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "旧消息",
+            },
+            self.data_dir,
+            "2026-12-01T10:00:30Z",
+        )
+        self.assertEqual(r_tail, {})
+
+        # 10A-1: 过渡期用户手快在旧窗发了新消息（step=31 > 29） -> 0-Token 拦截并暂存原话
+        old_lines.append(json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 31, "content": "帮我顺便检查一下 C 盘剩余空间和 Docker 镜像"}, ensure_ascii=False))
+        old_tp.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
         r_old = run_hook(
             {
                 "conversationId": old_cid,
@@ -467,9 +488,9 @@ class AutoHandoffPluginTests(unittest.TestCase):
             "2026-12-01T10:01:00Z",
         )
         self.assertEqual(r_old.get("terminationBehavior"), "terminate")
-        md_old = r_old["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-        self.assertIn(f"conversation://{new_cid}", md_old)
-        self.assertIn("本窗已交接", md_old)
+        err_old = r_old["injectSteps"][0]["errorMessage"]["userMessage"]
+        self.assertIn("系统维护 · 接力 #2", err_old)
+        self.assertIn("本窗已交接", err_old)
 
         # 10B: 用户点进新窗发 2 字「继续」 -> 同时触发两件事：
         #      (1) 自动派发静默归档旧窗命令 --archive-pending --target old_cid
