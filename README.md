@@ -1,5 +1,7 @@
 # Auto-Handoff · Antigravity 自动长窗交接与冷窗防烧额插件 (v1.0.0)
 
+**中文文档** | [English](./README_EN.md)
+
 > 一款专为 **Google Antigravity** 打造的轻量化上下文护航插件：
 > **长对话自动整理交接包 → 无缝创建同项目干净新窗口 → 自动归档旧窗口**，并内置 **冷窗防烧额（Prompt Cache 失效检测）** 与 **Pro / 5x / 20x 三档一键预设**。
 >

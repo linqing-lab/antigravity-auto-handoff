@@ -38,7 +38,7 @@ def copy_plugin_files(src_root: pathlib.Path, dst_root: pathlib.Path) -> None:
         shutil.rmtree(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
 
-    for rel in ("plugin.json", "config.default.json", "README.md", "uninstall.py"):
+    for rel in ("plugin.json", "config.default.json", "README.md", "README_EN.md", "uninstall.py"):
         src_f = src_root / rel
         if src_f.exists():
             shutil.copy2(src_f, dst_root / rel)
