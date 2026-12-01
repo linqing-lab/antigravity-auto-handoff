@@ -85,7 +85,8 @@ class AutoHandoffPluginTests(unittest.TestCase):
         r_pro = run_manage(["preset", "pro"], self.data_dir)
         self.assertEqual(r_pro["config"]["thresholds"]["gemini"]["hard"], 160000)
         self.assertEqual(r_pro["config"]["thresholds"]["claude"]["hard"], 100000)
-        self.assertEqual(r_pro["config"]["idle_handoff"]["min_idle_minutes"]["gemini"], 35)
+        self.assertEqual(r_pro["config"]["idle_handoff"]["min_idle_minutes"]["gemini"], 25)
+        self.assertEqual(r_pro["config"]["idle_handoff"]["min_idle_minutes"]["claude"], 6)
 
         r_20x = run_manage(["preset", "20x"], self.data_dir)
         self.assertEqual(r_20x["config"]["thresholds"]["gemini"]["hard"], 320000)
@@ -349,6 +350,119 @@ class AutoHandoffPluginTests(unittest.TestCase):
         p3 = subprocess.run(cmd_purge, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
         self.assertFalse(data_dir.exists())
+
+    def test_08_cold_rescue_scan_and_distill(self) -> None:
+        run_manage(["preset", "5x"], self.data_dir)
+        fake_brain = self.root / "brain"
+        cid_cold = "11111111-2222-3333-4444-555555555555"
+        cid_sub = "99999999-2222-3333-4444-555555555555"
+
+        # 构造一个含大段噪音但体积 280K、已闲置 2 小时的主会话
+        tp_cold = fake_brain / cid_cold / ".system_generated" / "logs" / "transcript.jsonl"
+        tp_cold.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1, "created_at": "2026-12-01T08:00:00Z", "content": "<USER_REQUEST>帮我重构支付模块的超时重试逻辑</USER_REQUEST>"}, ensure_ascii=False),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "created_at": "2026-12-01T08:01:00Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 5000,
+                "cache_read_tokens": 275000,
+                "output_tokens": 800,
+                "thinking": "冗长思考内容" * 500,
+                "tool_calls": [{"name": "edit_file", "args": {"Path": "/project/src/payment_retry.py"}}],
+                "content": "已完成支付模块指数退避重试核心重构，下一步待补单元测试。",
+            }, ensure_ascii=False),
+        ]
+        tp_cold.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # 构造一个 300K 的子代理，验证雷达必须跳过
+        tp_sub = fake_brain / cid_sub / ".system_generated" / "logs" / "transcript.jsonl"
+        tp_sub.parent.mkdir(parents=True, exist_ok=True)
+        write_transcript(
+            tp_sub,
+            {"source": "SYSTEM", "type": "SYSTEM_MESSAGE"},
+            [{"model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 295000, "output_tokens": 500, "step_index": 3, "created_at": "2026-12-01T08:00:00Z"}],
+        )
+
+        env = os.environ.copy()
+        env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+        env["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
+        env["AUTO_HANDOFF_NOW_ISO"] = "2026-12-01T10:30:00Z"  # 闲置 149 分钟
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+
+        cmd_scan = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "scan"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "scan"]
+        ps = subprocess.run(cmd_scan, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+        self.assertEqual(ps.returncode, 0, ps.stdout + ps.stderr)
+        scan_res = json.loads(ps.stdout)
+        self.assertEqual(scan_res["count"], 1)
+        self.assertEqual(scan_res["cold_windows"][0]["conversation_id"], cid_cold)
+        self.assertEqual(scan_res["cold_windows"][0]["risk"], "HIGH")
+
+        # 离线榨汁验证
+        cmd_dist = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "distill", "--conv", cid_cold[:8], "--pending-input", "现在帮我补全支付重试单测"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "distill", "--conv", cid_cold[:8], "--pending-input", "现在帮我补全支付重试单测"]
+        pd = subprocess.run(cmd_dist, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+        self.assertEqual(pd.returncode, 0, pd.stdout + pd.stderr)
+        dist_res = json.loads(pd.stdout)
+        self.assertTrue(dist_res["ok"])
+        self.assertGreater(dist_res["approx_reduction_pct"], 90.0)
+        rescue_txt = pathlib.Path(dist_res["rescue_file"]).read_text(encoding="utf-8")
+        self.assertIn("支付模块的超时重试逻辑", rescue_txt)
+        self.assertIn("/project/src/payment_retry.py", rescue_txt)
+        self.assertIn("现在帮我补全支付重试单测", rescue_txt)
+        self.assertNotIn("冗长思考内容", rescue_txt)
+
+    def test_09_cold_block_intercept_and_bypass(self) -> None:
+        run_manage(["preset", "5x"], self.data_dir)
+        run_manage(["set", "--idle-mode", "cold_block"], self.data_dir)
+
+        steps = [
+            {"model": "gemini-4-neon-xhigh", "input_tokens": 3000, "cache_read_tokens": 177000, "output_tokens": 500, "step_index": 15, "timestamp": "2026-12-01T08:00:00Z", "content": "已完成接口联调。"},
+        ]
+        write_transcript(self.transcript, {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "帮我联调接口"}, steps)
+
+        payload = {
+            "conversationId": "cold-block-conv-01",
+            "transcriptPath": str(self.transcript),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "帮我继续改下一接口",
+        }
+        # 第 1 次发消息（闲置 2 小时 >= 60 分钟）：0 Token 拦截并自动榨汁
+        r1 = run_hook(payload, self.data_dir, "2026-12-01T10:00:00Z")
+        self.assertEqual(r1.get("terminationBehavior"), "terminate")
+        err_msg = r1["injectSteps"][0]["errorMessage"]["userMessage"]
+        self.assertIn("冷窗防暴击拦截", err_msg)
+        self.assertIn("离线救援冷窗 cold-blo", err_msg)
+
+        # 第 2 次在同一 step_index 重发：逃生阀自动放行，并转入冷窗提醒 + pending_idle_check
+        r2 = run_hook(payload, self.data_dir, "2026-12-01T10:00:15Z")
+        self.assertNotEqual(r2.get("terminationBehavior"), "terminate")
+        self.assertIn("🧊 冷窗提醒", r2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_10_rescue_dry_run(self) -> None:
+        fake_brain = self.root / "brain2"
+        cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        tp = fake_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        write_transcript(
+            tp,
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "测试离线救援"},
+            [{"model": "gemini-4-neon-xhigh", "input_tokens": 4000, "cache_read_tokens": 196000, "output_tokens": 400, "step_index": 5, "created_at": "2026-12-01T07:00:00Z", "content": "测试答复"}],
+        )
+        env = os.environ.copy()
+        env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+        env["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+        cmd = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--conv", cid[:8], "--dry-run"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--conv", cid[:8], "--dry-run"]
+        pr = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+        self.assertEqual(pr.returncode, 0, pr.stdout + pr.stderr)
+        res = json.loads(pr.stdout)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["old_conversation_id"], cid)
 
 
 if __name__ == "__main__":

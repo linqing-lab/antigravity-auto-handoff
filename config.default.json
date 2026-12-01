@@ -24,9 +24,14 @@
     "require_cache_miss": true,
     "cache_hit_threshold": 0.30,
     "min_idle_minutes": {
-      "gemini": 45,
+      "gemini": 30,
+      "claude": 8,
+      "default": 25
+    },
+    "cold_block_min_idle_minutes": {
+      "gemini": 60,
       "claude": 15,
-      "default": 30
+      "default": 45
     },
     "min_tokens": {
       "gemini": 100000,

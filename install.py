@@ -82,9 +82,9 @@ def write_runtime_hooks_json(dst_root: pathlib.Path, python_exe: str) -> None:
 
 def choose_preset_interactive() -> str:
     print("\n请选择适合你的订阅档位预设（安装后随时可一句话让 AI 切换）：")
-    print("  [1] Pro  极致省额档  — Gemini 120K/160K | Claude 75K/100K  | 冷窗 35/10分钟")
-    print("  [2] 5x   均衡推荐档  — Gemini 150K/200K | Claude 90K/120K  | 冷窗 45/15分钟  (推荐)")
-    print("  [3] 20x  宽松大窗档  — Gemini 220K/320K | Claude 120K/160K | 冷窗 60/20分钟")
+    print("  [1] Pro  极致省额档  — Gemini 120K/160K | Claude 75K/100K  | 冷窗 25/6分钟")
+    print("  [2] 5x   均衡推荐档  — Gemini 150K/200K | Claude 90K/120K  | 冷窗 30/8分钟   (推荐)")
+    print("  [3] 20x  宽松大窗档  — Gemini 220K/320K | Claude 120K/160K | 冷窗 30/10分钟")
     mapping = {"1": "pro", "pro": "pro", "2": "5x", "5x": "5x", "": "5x", "3": "20x", "20x": "20x"}
     while True:
         try:
@@ -154,8 +154,8 @@ def main() -> int:
     )
 
     print("============================================================")
-    print("  Antigravity Auto-Handoff 插件一键安装程序 (v1.0.0)")
-    print("  自动长窗监测 · 冷窗防烧额 · 无损交接开新窗 · 旧窗归档")
+    print("  Antigravity Auto-Handoff 插件一键安装程序 (v1.1.0)")
+    print("  自动长窗监测 · 冷窗防烧额 · 0-Token 离线榨汁 · 无损交接开新窗")
     print("============================================================")
     print(f"Python 解释器 : {python_exe}")
     print(f"插件安装目录  : {dst_root}")

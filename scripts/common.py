@@ -3,7 +3,7 @@
 """
 Auto-Handoff 公共基础模块（scripts/common.py）
 负责：
-1. 跨平台数据目录与配置加载（支持 Pro / 5x / 20x 三档一键预设）；
+1. 跨平台数据目录与配置加载（支持 Pro / 5x / 20x 三档一键预设与冷窗防烧额黄金时间）；
 2. 跨端 transcript.jsonl 路径定位与尾部高效解析；
 3. 会话级原子状态读写与轻量日志轮转。
 """
@@ -23,7 +23,7 @@ PLUGIN_ROOT = pathlib.Path(
 
 TAIL_READ_BYTES = 262144  # 仅读取 transcript 尾部 256 KB，确保毫秒级响应
 
-# 针对不同订阅档位的三套推荐预设
+# 针对不同订阅档位的三套推荐预设（v1.1.0：按实测缓存失效率拐点调优冷窗检查时间）
 PRESETS: dict[str, dict[str, Any]] = {
     "pro": {
         "label": "Pro 极致省额档（卡在 200K 阶梯红线内，力保小额度池）",
@@ -38,7 +38,8 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "after_warmup",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
-            "min_idle_minutes": {"gemini": 35, "claude": 10, "default": 25},
+            "min_idle_minutes": {"gemini": 25, "claude": 6, "default": 20},
+            "cold_block_min_idle_minutes": {"gemini": 45, "claude": 12, "default": 35},
             "min_tokens": {"gemini": 80000, "claude": 50000, "default": 65000},
         },
     },
@@ -55,12 +56,13 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "after_warmup",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
-            "min_idle_minutes": {"gemini": 45, "claude": 15, "default": 30},
+            "min_idle_minutes": {"gemini": 30, "claude": 8, "default": 25},
+            "cold_block_min_idle_minutes": {"gemini": 60, "claude": 15, "default": 45},
             "min_tokens": {"gemini": 100000, "claude": 60000, "default": 80000},
         },
     },
     "20x": {
-        "label": "20x 宽松大窗档（少打断长任务，主打防 320K+ 降智与失忆）",
+        "label": "20x 宽松大窗档（少打断长任务，主打防 320K+ 降智与冷窗暴击）",
         "thresholds": {
             "gemini": {"soft": 220000, "hard": 320000},
             "claude": {"soft": 120000, "hard": 160000},
@@ -72,7 +74,8 @@ PRESETS: dict[str, dict[str, Any]] = {
             "mode": "after_warmup",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
-            "min_idle_minutes": {"gemini": 60, "claude": 20, "default": 40},
+            "min_idle_minutes": {"gemini": 30, "claude": 10, "default": 25},
+            "cold_block_min_idle_minutes": {"gemini": 60, "claude": 15, "default": 45},
             "min_tokens": {"gemini": 150000, "claude": 80000, "default": 120000},
         },
     },
@@ -83,7 +86,7 @@ def get_data_dir() -> pathlib.Path:
     """
     获取持久化数据目录（升级/重装插件不丢失配置与交接归档）。
     统一固定在 ~/.gemini/config/auto-handoff-data，确保 install.py / hook_guard.py /
-    handoff_create.py / manage_config.py 四者读写同一份 config.json 与 state/，
+    handoff_create.py / manage_config.py / cold_rescue.py 读写同一份 config.json 与 state/，
     避免仅在 hook 进程注入 PLUGIN_DATA 导致配置分裂。
     """
     env_override = os.environ.get("AUTO_HANDOFF_DATA_DIR", "").strip()
@@ -102,6 +105,10 @@ def get_state_dir() -> pathlib.Path:
 
 def get_archive_dir() -> pathlib.Path:
     return get_data_dir() / "archives"
+
+
+def get_rescue_dir() -> pathlib.Path:
+    return get_data_dir() / "rescues"
 
 
 def get_log_file() -> pathlib.Path:
@@ -201,6 +208,21 @@ def save_state(conv_id: str, state: dict[str, Any]) -> None:
         log_line(f"save_state error: {e}")
 
 
+def get_brain_roots() -> list[pathlib.Path]:
+    """获取跨客户端形态（Antigravity 2.0 / IDE / CLI）的 brain 根目录列表。"""
+    env_brain = os.environ.get("AUTO_HANDOFF_BRAIN_DIR", "").strip()
+    if env_brain:
+        p = pathlib.Path(env_brain).expanduser().resolve()
+        return [p] if p.exists() else []
+    home = pathlib.Path.home()
+    roots: list[pathlib.Path] = []
+    for product_dir in ("antigravity", "antigravity-ide", "antigravity-cli"):
+        cand = home / ".gemini" / product_dir / "brain"
+        if cand.exists() and cand.is_dir():
+            roots.append(cand)
+    return roots
+
+
 def find_transcript_path(conv_id: str, hint_path: str = "") -> str:
     """跨客户端形态（Antigravity 2.0 / IDE / CLI）定位当前会话的 transcript.jsonl。"""
     if hint_path:
@@ -209,9 +231,8 @@ def find_transcript_path(conv_id: str, hint_path: str = "") -> str:
             return str(hp)
     if not conv_id:
         return ""
-    home = pathlib.Path.home()
-    for product_dir in ("antigravity", "antigravity-ide", "antigravity-cli"):
-        cand = home / ".gemini" / product_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    for brain_root in get_brain_roots():
+        cand = brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
         if cand.exists() and cand.is_file():
             return str(cand)
     return ""
@@ -229,6 +250,47 @@ def parse_iso_timestamp(ts_str: str) -> datetime.datetime | None:
         return dt.astimezone(datetime.timezone.utc)
     except Exception:
         return None
+
+
+def get_now_utc() -> datetime.datetime:
+    """获取当前 UTC 时间（支持 AUTO_HANDOFF_NOW_ISO 环境变量用于自动化测试）。"""
+    override = os.environ.get("AUTO_HANDOFF_NOW_ISO", "").strip()
+    if override:
+        parsed = parse_iso_timestamp(override)
+        if parsed is not None:
+            return parsed
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def format_idle_duration(minutes: float) -> str:
+    """将闲置分钟数格式化为易读中文。"""
+    if minutes >= 90:
+        return f"约 {minutes / 60.0:.1f} 小时"
+    return f"约 {int(round(minutes))} 分钟"
+
+
+def is_transcript_subagent(transcript_path: str) -> bool | None:
+    """纯本地 0ms 首行识别是否为子代理/Swarm Worker，无法判断时返回 None。"""
+    if not transcript_path:
+        return None
+    tp = pathlib.Path(transcript_path)
+    if not tp.exists() or not tp.is_file():
+        return None
+    try:
+        with tp.open("r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline().strip()
+        if not first_line:
+            return None
+        first_obj = json.loads(first_line)
+        src = str(first_obj.get("source") or "")
+        typ = str(first_obj.get("type") or "")
+        if src == "SYSTEM" and typ == "SYSTEM_MESSAGE":
+            return True
+        if src == "USER_EXPLICIT" and typ == "USER_INPUT":
+            return False
+    except Exception:
+        pass
+    return None
 
 
 def read_tail_planner_responses(transcript_path: str) -> list[dict[str, Any]]:

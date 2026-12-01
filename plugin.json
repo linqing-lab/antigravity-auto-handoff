@@ -1,5 +1,5 @@
 {
   "name": "auto-handoff",
-  "version": "1.0.0",
-  "description": "Antigravity 自动长窗监测、冷窗防烧额与无损接力交接插件：自动监测上下文水位与 Prompt Cache 失效，支持 Pro/5x/20x 三档一键预设，一键整理交接包并自动创建同项目干净新窗口、归档旧窗口。"
+  "version": "1.1.0",
+  "description": "Antigravity 自动长窗监测、冷窗防烧额（含冷窗雷达与 0 Token 离线榨汁救援）及无损接力交接插件，支持 Pro/5x/20x 三档一键预设。"
 }

@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动长窗监测 + 冷窗防烧额守护钩子（PreInvocation + Stop）
+Antigravity 自动长窗监测 + 冷窗防烧额守护钩子（PreInvocation + Stop）v1.1.0
 
 功能特性：
-1. PreInvocation（软警戒 + 冷窗预告）：
+1. PreInvocation（软警戒 + 冷窗预告 + 可选 cold_block 防暴击拦截）：
    - 上下文跨过软警戒线时，在回复末尾附带一行水位提示条（每涨 soft_repeat_step 最多提示一次）；
-   - 检测到窗口闲置超时且体积已较胖时，记录本轮起跑点并在末尾展示「🧊 冷窗提醒」。
+   - 检测到窗口闲置超时且体积已较胖时，记录本轮起跑点并在末尾展示「🧊 冷窗提醒」；
+   - 当 idle_handoff.mode == "cold_block" 且达到必凉高危门槛时，在云端模型扣费前 0 Token 拦截，
+     纯本地离线榨汁提取 ~10K 精华文档，并留出逃生阀（用户再发一次即自动放行）。
 2. Stop（硬红线 + 冷窗复热趁热瘦身）：
    - 仅在单轮正常收口（NO_TOOL_CALL）且后台任务全空闲（fullyIdle != false）时生效；
    - 触发路径 A（长窗硬红线）：上下文跨过 hard 阈值 → 自动整理交接包并建同项目干净新窗、归档旧窗；
-   - 触发路径 B（冷窗防烧额）：闲置超时 + 体积达标 + 本轮首步实测 Prompt Cache 确实跌穿（默认 Hit% < 30%）→ 趁刚重新捂热的 99% 热缓存低成本自动交接开新窗；若隔了很久但缓存依然命中则静默放行、绝不误切；
-   - 纯本地 0ms 首行识别并跳过子代理 / Swarm Worker，内置多重防死循环熔断，任何异常静默放行绝不阻塞主对话。
+   - 触发路径 B（冷窗防烧额）：闲置超时 + 体积达标 + 本轮首步实测 Prompt Cache 确实跌穿（默认 Hit% < 30%）
+     → 趁刚重新捂热的 99% 热缓存低成本自动交接开新窗；若缓存依然命中则静默放行、绝不误切；
+   - 纯本地 0ms 首行识别并跳过子代理 / Swarm Worker，内置 4 重防死循环熔断，任何异常静默放行绝不阻塞主对话。
 """
 
 from __future__ import annotations
 
-import datetime
 import json
 import os
 import pathlib
 import sys
 import urllib.request
 
-# 确保可导入同目录 common.py
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -32,7 +33,10 @@ from common import (  # noqa: E402
     PLUGIN_ROOT,
     classify_model_family,
     find_transcript_path,
+    format_idle_duration,
     format_k,
+    get_now_utc,
+    is_transcript_subagent,
     load_config,
     load_state,
     log_line,
@@ -40,23 +44,6 @@ from common import (  # noqa: E402
     read_tail_planner_responses,
     save_state,
 )
-
-
-def get_now_utc() -> datetime.datetime:
-    """获取当前 UTC 时间（支持 AUTO_HANDOFF_NOW_ISO 环境变量用于自动化测试）。"""
-    override = os.environ.get("AUTO_HANDOFF_NOW_ISO", "").strip()
-    if override:
-        parsed = parse_iso_timestamp(override)
-        if parsed is not None:
-            return parsed
-    return datetime.datetime.now(datetime.timezone.utc)
-
-
-def format_idle_duration(minutes: float) -> str:
-    """将闲置分钟数格式化为易读中文。"""
-    if minutes >= 90:
-        return f"约 {minutes / 60.0:.1f} 小时"
-    return f"约 {int(round(minutes))} 分钟"
 
 
 def format_python_cmd() -> str:
@@ -68,34 +55,15 @@ def format_python_cmd() -> str:
 
 
 def detect_is_subagent(conv_id: str, state: dict, transcript_path: str = "") -> bool:
-    """
-    判断当前会话是否为子代理或 Swarm Worker（避免误对子代理触发换窗）。
-    优先读取 transcript.jsonl 首行（纯本地 0ms：主会话为 USER_EXPLICIT/USER_INPUT，
-    子代理/Worker 为 SYSTEM/SYSTEM_MESSAGE）；仅首行不可用时才兜底查 ConversationService。
-    """
+    """判断当前会话是否为子代理或 Swarm Worker（纯本地 0ms 首行优先）。"""
     if "is_subagent" in state:
         return bool(state["is_subagent"])
 
-    if transcript_path:
-        tp = pathlib.Path(transcript_path)
-        if tp.exists() and tp.is_file():
-            try:
-                with tp.open("r", encoding="utf-8", errors="ignore") as f:
-                    first_line = f.readline().strip()
-                if first_line:
-                    first_obj = json.loads(first_line)
-                    src = str(first_obj.get("source") or "")
-                    typ = str(first_obj.get("type") or "")
-                    if src == "SYSTEM" and typ == "SYSTEM_MESSAGE":
-                        state["is_subagent"] = True
-                        save_state(conv_id, state)
-                        return True
-                    if src == "USER_EXPLICIT" and typ == "USER_INPUT":
-                        state["is_subagent"] = False
-                        save_state(conv_id, state)
-                        return False
-            except Exception as e:
-                log_line(f"detect_is_subagent first-line read error: {e}")
+    local_res = is_transcript_subagent(transcript_path)
+    if local_res is not None:
+        state["is_subagent"] = local_res
+        save_state(conv_id, state)
+        return local_res
 
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
@@ -222,8 +190,10 @@ def handle_hook(payload: dict) -> dict:
     idle_enabled = bool(idle_cfg.get("enabled", True))
     idle_mode = str(idle_cfg.get("mode", "after_warmup")).lower()
     idle_min_map = idle_cfg.get("min_idle_minutes") or {}
+    block_min_map = idle_cfg.get("cold_block_min_idle_minutes") or {}
     idle_tok_map = idle_cfg.get("min_tokens") or {}
-    min_idle_minutes = float(idle_min_map.get(family, idle_min_map.get("default", 30)))
+    min_idle_minutes = float(idle_min_map.get(family, idle_min_map.get("default", 25)))
+    cold_block_minutes = float(block_min_map.get(family, block_min_map.get("default", 45)))
     idle_min_tokens = int(idle_tok_map.get(family, idle_tok_map.get("default", 80000)))
     require_cache_miss = bool(idle_cfg.get("require_cache_miss", True))
     cache_hit_threshold = float(idle_cfg.get("cache_hit_threshold", 0.30))
@@ -236,7 +206,7 @@ def handle_hook(payload: dict) -> dict:
         return {}
 
     # ------------------------------------------------------------------
-    # 1) PreInvocation：软水位提示 + 冷窗复聊探测与提示
+    # 1) PreInvocation：冷窗防暴击拦截（可选）/ 软水位提示 / 冷窗复聊探测
     # ------------------------------------------------------------------
     if event == "PreInvocation":
         now_utc = get_now_utc()
@@ -244,6 +214,60 @@ def handle_hook(payload: dict) -> dict:
         if latest_ts is not None:
             idle_minutes = max(0.0, (now_utc - latest_ts).total_seconds() / 60.0)
 
+        # 1A) 可选极致省额模式 cold_block：达到必凉高危门槛时，在云端模型扣费前 0 Token 拦截并本地榨汁
+        if (
+            idle_enabled
+            and idle_mode == "cold_block"
+            and idle_minutes >= cold_block_minutes
+            and ctx_tokens >= idle_min_tokens
+            and int(state.get("cold_block_bypass_step") or -1) != step_idx
+        ):
+            rescue_file = ""
+            dist_tokens = 0
+            try:
+                import cold_rescue  # noqa: E402
+
+                dist = cold_rescue.distill_conversation(
+                    conv_id=conv_id or "cold",
+                    transcript_path=transcript_path,
+                    pending_input=str(payload.get("lastUserInput") or ""),
+                )
+                rescue_file = str(dist.get("rescue_file") or "")
+                dist_tokens = int(dist.get("approx_distilled_tokens") or 0)
+            except Exception as e:
+                log_line(f"cold_block distill skipped: {e}")
+
+            state["cold_block_bypass_step"] = step_idx
+            state["last_rescue_file"] = rescue_file
+            save_state(conv_id, state)
+
+            idle_text = format_idle_duration(idle_minutes)
+            log_line(
+                f"PreInvocation COLD_BLOCK conv={conv_id[:8]} ctx={ctx_tokens} idle_min={idle_minutes:.1f} rescue={rescue_file}"
+            )
+            block_msg = (
+                f"🛡️ [AUTO-HANDOFF 冷窗防暴击拦截] 本窗已闲置{idle_text}，当前体积约 {format_k(ctx_tokens)} tokens"
+                f"（此时直接继续极易触发全价冷启动扣费）。本次调用已在扣费前拦截（0 Token 消耗）"
+                + (
+                    f"，并已纯本地 0 Token 榨汁生成约 {format_k(dist_tokens)} 精华：`{rescue_file}`。"
+                    if rescue_file
+                    else "。"
+                )
+                + f"\n👉 省 90%+ 额度做法：切到任意新窗口对 AI 说「离线救援冷窗 {conv_id[:8]}」，即可只花约 30K 建新窗续接并自动归档本窗。"
+                + "\n👉 如仍需强行在原窗继续：直接再发送一次消息即可自动放行（本轮答完后仍会趁热瘦身交接）。"
+            )
+            return {
+                "injectSteps": [
+                    {
+                        "errorMessage": {
+                            "userMessage": block_msg,
+                        }
+                    }
+                ],
+                "terminationBehavior": "terminate",
+            }
+
+        # 1B) 常规冷窗探测（after_warmup / remind_only / cold_block逃生阀放行后）
         idle_detected = (
             idle_enabled
             and idle_minutes >= min_idle_minutes
@@ -251,11 +275,10 @@ def handle_hook(payload: dict) -> dict:
             and int(state.get("last_idle_checked_step") or -1) != step_idx
         )
 
-        # 若命中冷窗条件，记录起跑点供本轮 Stop 核验真实缓存命中率
         state_dirty = False
         if idle_detected:
             state["last_idle_checked_step"] = step_idx
-            if idle_mode == "after_warmup":
+            if idle_mode in ("after_warmup", "cold_block"):
                 state["pending_idle_check"] = {
                     "since_step": step_idx,
                     "idle_minutes": round(idle_minutes, 1),
@@ -264,7 +287,7 @@ def handle_hook(payload: dict) -> dict:
                 }
             state_dirty = True
 
-        # 判断是否需要发送常规软警戒提示
+        # 1C) 常规长窗软警戒提示
         need_soft_notice = False
         if ctx_tokens >= soft_limit:
             last_soft = int(state.get("last_soft_tokens") or 0)
@@ -281,7 +304,6 @@ def handle_hook(payload: dict) -> dict:
         if not need_soft_notice and not idle_detected:
             return {}
 
-        # 构造清晰统一的末尾单行提示（不打断主回复，同时覆盖长窗水位与冷窗提示）
         idle_text = format_idle_duration(idle_minutes)
         if ctx_tokens >= hard_limit and mode in ("hybrid", "auto"):
             footer_line = (
@@ -295,7 +317,7 @@ def handle_hook(payload: dict) -> dict:
                 f"请先正常完成本轮核心回应，仅在回复最末尾另起一行附上：`{footer_line}`。"
             )
         elif idle_detected:
-            if idle_mode == "after_warmup":
+            if idle_mode in ("after_warmup", "cold_block"):
                 if require_cache_miss:
                     footer_line = (
                         f"> 🧊 冷窗提醒：本窗已闲置{idle_text}（当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}），"
@@ -356,13 +378,10 @@ def handle_hook(payload: dict) -> dict:
         trigger_kind = ""
         idle_detail: dict | None = None
 
-        # 路径 A：常规硬红线
         if mode in ("hybrid", "auto") and ctx_tokens >= hard_limit:
             trigger_kind = "hard_limit"
-            if "pending_idle_check" in state:
-                state.pop("pending_idle_check", None)
-        # 路径 B：冷窗复热 · 趁热瘦身
-        elif idle_enabled and idle_mode == "after_warmup" and state.get("pending_idle_check"):
+            state.pop("pending_idle_check", None)
+        elif idle_enabled and idle_mode in ("after_warmup", "cold_block") and state.get("pending_idle_check"):
             pending = state.pop("pending_idle_check", None) or {}
             since_step = int(pending.get("since_step") or 0)
             turn_recs = [r for r in records if int(r["step_index"]) > since_step]

@@ -148,7 +148,7 @@ def main() -> int:
     p_set.add_argument("--claude-soft", type=int)
     p_set.add_argument("--claude-hard", type=int)
     p_set.add_argument("--idle-enabled", choices=["true", "false"])
-    p_set.add_argument("--idle-mode", choices=["after_warmup", "remind_only"])
+    p_set.add_argument("--idle-mode", choices=["after_warmup", "remind_only", "cold_block"])
     p_set.add_argument("--idle-require-miss", choices=["true", "false"])
     p_set.add_argument("--idle-gemini-min", type=int)
     p_set.add_argument("--idle-claude-min", type=int)
