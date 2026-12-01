@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动交接与建新窗执行器（scripts/handoff_create.py）v1.2.0
+Antigravity 自动交接与建新窗执行器（scripts/handoff_create.py）v1.2.2
 通过官方本地 ConversationService HTTP+JSON 接口：
 1. 读取当前旧窗口元数据（标题、所属项目、环境、分组、当前模型）；
-2. 将交接包备份至持久化 archives/ 目录；
-3. 创建继承同项目/同模型/递增接力标题的干净新窗口，直塞完整交接包（1 步极速接棒）；
-4. 支持两种自动归档策略：
+2. 自动从旧窗 transcript_full.jsonl 提取交接前最后一条实质 AI 回复原文（防切窗/归档前未看清）；
+3. 将交接包备份至持久化 archives/ 目录；
+4. 创建继承同项目/同模型/递增接力标题的干净新窗口，直塞完整交接包与上次回复原文（1 步极速接棒）；
+5. 支持两种自动归档策略：
    - deferred（默认，零打断打字）：先登记待归档队列与新窗父指针，等用户切入新窗首聊时自动静默归档旧窗；
    - immediate（或 --archive-now）：当场立即归档旧窗；
-5. 支持 --archive-pending 静默清理待归档队列中的旧窗口。
+6. 支持 --archive-pending 静默清理待归档队列中的旧窗口。
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from common import (  # noqa: E402
     load_pending_archives,
     load_state,
     parse_iso_timestamp,
+    read_last_substantive_reply,
     read_latest_user_input_step,
     read_tail_planner_responses,
     remove_pending_archive,
@@ -86,8 +88,14 @@ def build_next_title(old_title: str, old_summary: str) -> str:
     return f"{base} · 接力 #2"
 
 
-def wrap_handoff_prompt(raw_payload: str, old_conv_id: str, old_title: str, archive_file: str) -> str:
-    """为投喂给新窗口的交接包加上标准接棒头尾指令，保留直塞全文实现最快 1 步确认接棒。"""
+def wrap_handoff_prompt(
+    raw_payload: str,
+    old_conv_id: str,
+    old_title: str,
+    archive_file: str,
+    last_reply: str = "",
+) -> str:
+    """为投喂给新窗口的交接包加上标准接棒头尾指令，自动带入上一窗口最后一条实质回复原文，实现 1 步无损接棒。"""
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     link_part = f"[旧窗口回溯链接](conversation://{old_conv_id})" if old_conv_id else "手动交接"
     header = (
@@ -96,13 +104,36 @@ def wrap_handoff_prompt(raw_payload: str, old_conv_id: str, old_title: str, arch
         + (f"，本地交接归档：`{archive_file}`" if archive_file else "")
         + "）交接过来的完整上下文。\n\n---\n\n"
     )
-    footer = (
-        "\n\n---\n\n"
-        "**接棒指令**：请完整吸收以上交接内容，**先不要擅自重复执行已完成的操作或大范围扫描**；"
-        "用 4~6 行简体中文简短确认已接棒（列出核心目标、关键红线与下一步待办），然后静候用户指示（或按交接包中明确授权的待办继续）。"
-    )
     body = raw_payload.strip()
-    if "接棒指令" in body:
+    clean_last = (last_reply or "").strip()
+    has_last_section = "上一窗口最后一次完整回复原文" in body
+    if clean_last and not has_last_section:
+        body = (
+            body
+            + "\n\n---\n\n"
+            + "## 📎 上一窗口最后一次完整回复原文（防切窗或归档前未看清）\n\n"
+            + "> 以下为旧窗口交接前最后一条实质答复的完整原文（自动提取自旧窗本地日志）：\n\n"
+            + clean_last
+        )
+        has_last_section = True
+
+    if has_last_section:
+        footer = (
+            "\n\n---\n\n"
+            "**接棒指令**：请完整吸收以上交接内容，**先不要擅自重复执行已完成的操作或大范围扫描**；"
+            "先用 **2~3 行**简体中文简短确认已接棒（写明当前角色/核心目标与关键红线），"
+            "随后紧接着输出「**📌 承接上一窗口最后一次完整回复**」板块，"
+            "**将上方「上一窗口最后一次完整回复原文」完整无损地呈现给用户（保留全部关键数据、源码行号、方案细节与待拍板选项，切勿过度压缩成一两句导致用户还要翻旧窗）**，"
+            "最后静候用户指示（或按交接包中明确授权的待办继续）。"
+        )
+    else:
+        footer = (
+            "\n\n---\n\n"
+            "**接棒指令**：请完整吸收以上交接内容，**先不要擅自重复执行已完成的操作或大范围扫描**；"
+            "用 4~6 行简体中文简短确认已接棒（列出核心目标、关键红线与下一步待办），然后静候用户指示（或按交接包中明确授权的待办继续）。"
+        )
+
+    if "接棒指令" in raw_payload:
         return header + body
     return header + body + footer
 
@@ -230,6 +261,7 @@ def main() -> int:
     parser.add_argument("--title", default="", help="可选：自定义新窗口标题")
     parser.add_argument("--model", default="", help="可选：指定新窗口模型 ID 或档位别名")
     parser.add_argument("--no-archive", action="store_true", help="本次不归档旧窗口")
+    parser.add_argument("--no-last-reply", action="store_true", help="本次不自动附带旧窗口最后一条完整回复")
     parser.add_argument("--archive-now", action="store_true", help="立即归档旧窗口（覆盖 deferred 延迟策略）")
     parser.add_argument("--archive-pending", action="store_true", help="仅静默归档待归档队列中的旧窗口")
     parser.add_argument("--target", default="", help="配合 --archive-pending 指定优先归档的旧窗 ID")
@@ -305,16 +337,35 @@ def main() -> int:
     env_id = str(old_meta.get("environmentId") or "").strip()
     model_id = args.model.strip() or detect_latest_model(old_cid) or "pro"
 
+    last_reply_text = ""
+    if cfg.get("include_last_reply", True) and not args.no_last_reply and old_cid:
+        max_reply_chars = int(cfg.get("last_reply_max_chars") or 6000)
+        reply_info = read_last_substantive_reply(old_cid, max_chars=max_reply_chars)
+        last_reply_text = str(reply_info.get("text") or "").strip()
+
     archive_file_str = ""
     if cfg.get("keep_handoff_archives", True) and not args.dry_run:
         arch_dir = get_archive_dir()
         arch_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         arch_path = arch_dir / f"handoff_{ts}_{(old_cid or 'manual')[:8]}.md"
-        arch_path.write_text(raw_payload, encoding="utf-8")
+        arch_content = raw_payload.rstrip()
+        if last_reply_text and "上一窗口最后一次完整回复原文" not in arch_content:
+            arch_content += (
+                "\n\n---\n\n## 📎 上一窗口最后一次完整回复原文\n\n"
+                + last_reply_text
+                + "\n"
+            )
+        arch_path.write_text(arch_content, encoding="utf-8")
         archive_file_str = str(arch_path)
 
-    full_prompt = wrap_handoff_prompt(raw_payload, old_cid, old_title, archive_file_str)
+    full_prompt = wrap_handoff_prompt(
+        raw_payload,
+        old_cid,
+        old_title,
+        archive_file_str,
+        last_reply=last_reply_text,
+    )
 
     create_body: dict = {
         "title": new_title,
@@ -339,6 +390,8 @@ def main() -> int:
                     "project_id": project_id,
                     "will_archive_old": bool(cfg.get("archive_old_conversation", True) and not args.no_archive),
                     "archive_timing": archive_timing,
+                    "last_reply_included": bool(last_reply_text),
+                    "last_reply_chars": len(last_reply_text),
                     "prompt_chars": len(full_prompt),
                 },
                 ensure_ascii=False,
@@ -409,6 +462,8 @@ def main() -> int:
         "pending_archive_queued": pending_archive_queued,
         "archive_error": archive_error,
         "archive_file": archive_file_str,
+        "last_reply_included": bool(last_reply_text),
+        "last_reply_chars": len(last_reply_text),
         "markdown_link": f"[👉 点击进入新接力窗口：{new_title}](conversation://{new_cid})",
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))

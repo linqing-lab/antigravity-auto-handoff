@@ -44,5 +44,7 @@
     }
   },
   "skip_subagents": true,
-  "keep_handoff_archives": true
+  "keep_handoff_archives": true,
+  "include_last_reply": true,
+  "last_reply_max_chars": 6000
 }

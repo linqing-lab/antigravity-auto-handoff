@@ -1,9 +1,9 @@
-# Auto-Handoff · Context Handoff, 🧊 Cold-Title Tagging, 0-Token Blocking & Deferred Archiving for Google Antigravity (v1.2.1)
+# Auto-Handoff · Context Handoff, Last-Reply Carryover, 🧊 Cold-Title Tagging & 0-Token Blocking for Google Antigravity (v1.2.2)
 
 [中文文档](./README.md) | **English**
 
 > A lightweight, local-first context & quota guardrail plugin for **Google Antigravity**:
-> **Auto-monitor long sessions → full-brief 1-step handoff to a fresh thread → deferred safe archiving (never interrupts your typing)**, with **default `cold_block` pre-billing 0-Token interception**, **4-char one-click carry-over rescue**, **0-Token Cold-Window Radar**, and **Pro / 5x / 20x** presets.
+> **Auto-monitor long sessions → carry the last full AI reply verbatim into the fresh thread → deferred safe archiving (never interrupts your typing)**, with **automatic `🧊 ` cold-title tagging**, **default `cold_block` pre-billing 0-Token interception**, **4-char one-click carry-over rescue**, **0-Token Cold-Window Radar**, and **Pro / 5x / 20x** presets.
 >
 > Built strictly with **Python 3.9+ standard library** — zero third-party packages, zero external network calls, zero data upload. Works on Windows, macOS, and Linux.
 
@@ -16,9 +16,10 @@ Long-running agent sessions suffer from two hidden quota drains and quality kill
 1. **Context Bloat, `>200K` Tiered Pricing & Attention Drift**: Once a thread passes 160K–200K+ tokens, every turn drags a massive prompt history while attention degrades.
 2. **Cold-Window Prompt Cache Misses**: During active chat, server-side prompt cache hit rates stay at **98%–99%**. Leave a bloated 250K–380K thread idle for 25–60+ minutes (or ~5 minutes on Claude), and sending even a single word like `"continue"` triggers a **full uncached input charge** across the entire history.
 
-**Auto-Handoff v1.2.0 delivers zero-interruption handoffs + pre-billing cold-start protection:**
+**Auto-Handoff v1.2.2 delivers last-reply carryover + zero-interruption handoffs + pre-billing cold-start protection:**
 
 - **📏 Compact Live Notices**: One-line watermark (`📏`) / idle (`🧊`) footers without clutter.
+- **📎 Verbatim Last-Reply Carryover (New in v1.2.2)**: Whenever a handoff triggers right after a long reply, `handoff_create.py` automatically extracts the last substantive AI reply from the old thread's local transcript (skipping handoff notices) and embeds it into the fresh thread's opening brief — so you never miss details even after switching windows or archiving the old thread.
 - **🚀 1-Step Full-Brief Handoff + Deferred Safe Archiving (New in v1.2.0)**: Spawns a clean same-project/group/model thread with the full brief for instant 1-step pickup. **Default `archive_timing: "deferred"` never yanks your current thread away while you are typing** — it silently archives the old thread automatically once you enter the new thread and send your first message. If you accidentally send in the already-handed-off old thread during the transition, `PreInvocation` blocks it at **0 tokens**, saves your message, and gives a 2-line clickable link to the new thread.
 - **🧊 Three Cold-Window Modes (`cold_block` On by Default)**:
   1. **`cold_block` *(Default — 0-Token pre-billing shield)***: Messaging a deeply cold bloated thread (default ≥60m Gemini / ≥15m Claude) is **blocked before LLM billing (0 tokens)**, distilling context & saving your prompt locally. If the hook has local RPC credentials it migrates automatically; in sandboxed hook environments it renders a crisp **2-line Markdown notice** — simply send **`救援冷窗` / `"Rescue cold window"`** in a fresh thread (no ID needed!) to carry your prompt over and archive the old thread, or resend once in place to bypass. Semi-cold gaps (30–60m Gemini) still verify actual cache hit rates so warm caches are never cut needlessly.
@@ -61,7 +62,7 @@ Telemetry across 934 real idle gaps shows Gemini cache miss rates jump from `3%`
 
 **Requirement**: **Python 3.9+** (no `pip install` needed).
 
-> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.1.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
+> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.2.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
 > ```bash
 > git clone https://github.com/linqing-lab/antigravity-auto-handoff.git
 > ```

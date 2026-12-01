@@ -153,9 +153,14 @@ def main() -> int:
         else (config_root / "auto-handoff-data").resolve()
     )
 
+    try:
+        plugin_ver = json.loads((SRC_ROOT / "plugin.json").read_text(encoding="utf-8")).get("version", "1.2.2")
+    except Exception:
+        plugin_ver = "1.2.2"
+
     print("============================================================")
-    print("  Antigravity Auto-Handoff 插件一键安装程序 (v1.2.1)")
-    print("  自动长窗监测 · 🧊 冷窗侧边栏打标 · 0-Token 秒拦 · 延迟安全归档")
+    print(f"  Antigravity Auto-Handoff 插件一键安装程序 (v{plugin_ver})")
+    print("  自动长窗监测 · 上次回复承接 · 🧊 冷窗打标 · 0-Token 秒拦 · 延迟归档")
     print("============================================================")
     print(f"Python 解释器 : {python_exe}")
     print(f"插件安装目录  : {dst_root}")

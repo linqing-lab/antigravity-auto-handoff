@@ -3,7 +3,7 @@ name: auto-handoff
 description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗防烧额已触发] / [AUTO-HANDOFF 静默收尾] / [AUTO-HANDOFF 静默冷窗打标] 钩子指令，或用户主动要求「交接开新窗 / 窗口太长了换新窗 / 趁热封箱 / 救援冷窗 / 扫一下我的冷窗 / 给冷窗加冰块标记 / 清理冷窗标记 / 离线救援冷窗 / 开启或关闭冷窗拦截 / 查看或修改自动交接配置与档位（Pro/5x/20x）」时使用。支持无损交接建新窗（延迟安全归档防打断打字）、冷窗 🧊 标题前缀自动打标与 0-Token 扣费前秒拦、免 ID 一键带字续聊与实时配置管理。
 ---
 
-# 自动长窗交接、🧊 冷窗打标与 0-Token 拦截规程（Auto-Handoff v1.2.1）
+# 自动长窗交接、🧊 冷窗打标与 0-Token 拦截规程（Auto-Handoff v1.2.2）
 
 ## 适用场景
 1. **自动触发（硬红线 / 半凉缓存失效）**：`Stop` 钩子注入 `[AUTO-HANDOFF 硬红线已触发]` 或 `[AUTO-HANDOFF 冷窗防烧额已触发]` 指令。
@@ -41,8 +41,8 @@ description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗�
   python3 "$HOME/.gemini/config/plugins/auto-handoff/scripts/handoff_create.py" --payload "<Artifact Directory Path>/scratch/handoff_payload.md"
   ```
 
-可选参数：`--model <模型ID或别名>`、`--title "<自定义标题>"`、`--archive-now`（立即归档旧窗）、`--no-archive`（不归档）。
-*(默认采用 `deferred` 延迟安全归档：建好新窗后绝不突然踢走旧窗输入框，待用户切进新窗发话时自动静默归档旧窗。)*
+可选参数：`--model <模型ID或别名>`、`--title "<自定义标题>"`、`--archive-now`（立即归档旧窗）、`--no-archive`（不归档）、`--no-last-reply`（本次不附带旧窗最后一条回复）。
+*(默认开启 `deferred` 延迟安全归档与 `include_last_reply` 无损承接：建好新窗后绝不突然踢走旧窗输入框，且脚本会自动从旧窗日志提取交接前最后一条实质 AI 回复原文带入新窗首条接棒回复，防用户切窗前没看清；待用户切进新窗发话时自动静默归档旧窗。)*
 
 ### 第 3 步：简洁交付并立即收尾
 从返回 JSON 中取出 `markdown_link`，用 **2~4 行简体中文**汇报触发原因与归档状态并醒目给出可点击新窗口链接，随后**立即结束回复**。
@@ -86,6 +86,7 @@ description: 当触发 [AUTO-HANDOFF 硬红线已触发] / [AUTO-HANDOFF 冷窗�
   - 默认切窗后自动静默归档（防打断打字）：`... manage_config.py set --archive-timing deferred`
   - 交接当场立即归档：`... manage_config.py set --archive-timing immediate`
   - 开关旧窗自动归档：`... manage_config.py set --archive-old true|false`
+  - 开关新窗自动带出上次完整回复：`... manage_config.py set --include-last-reply true|false`
 - **切换冷窗处理模式**：
   - 默认扣费前 0-Token 拦截提醒：`... manage_config.py set --idle-mode cold_block`
   - 先答完再趁热自动交接：`... manage_config.py set --idle-mode after_warmup`

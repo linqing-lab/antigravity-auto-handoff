@@ -523,6 +523,99 @@ class AutoHandoffPluginTests(unittest.TestCase):
         )
         self.assertEqual(r_new_2, {})
 
+    def test_11_carry_last_substantive_reply_to_new_window(self) -> None:
+        # 11A: Stop 钩子触发后存在过渡语，必须精准跳过 SYSTEM_MESSAGE([AUTO-HANDOFF) 之后的过渡语，直取真正的上一轮完整答复
+        fake_brain = self.root / "brain_v122"
+        cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        logs_dir = fake_brain / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        full_tp = logs_dir / "transcript_full.jsonl"
+        compact_tp = logs_dir / "transcript.jsonl"
+        full_lines = [
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1, "content": "<USER_REQUEST>为什么渲染这么慢</USER_REQUEST>"}, ensure_ascii=False),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "created_at": "2026-12-01T15:39:09Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 5000,
+                "cache_read_tokens": 330000,
+                "output_tokens": 600,
+                "content": "定位到 3 个拖慢点：\n1. 没开注意力加速；\n2. 默认 124 帧偏满；\n3. 80GB 显卡白开了 CPU 卸载。\n要我直接帮你打提速补丁吗？",
+            }, ensure_ascii=False),
+            json.dumps({
+                "type": "SYSTEM_MESSAGE",
+                "step_index": 3,
+                "content": "<SYSTEM_MESSAGE>\nStop hook blocked termination: [AUTO-HANDOFF 硬红线已触发] 请生成交接包...\n</SYSTEM_MESSAGE>",
+            }, ensure_ascii=False),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 4,
+                "model": "gemini-4-neon-xhigh",
+                "tool_calls": [{"name": "write_file", "args": {"Path": "handoff_payload.md"}}],
+                "content": "好的，我先为你整理交接包并创建新窗口。",
+            }, ensure_ascii=False),
+        ]
+        full_tp.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+        compact_tp.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+
+        old_brain = os.environ.get("AUTO_HANDOFF_BRAIN_DIR")
+        os.environ["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
+        try:
+            rep = common.read_last_substantive_reply(cid, max_chars=6000)
+            self.assertEqual(rep["step_index"], 2)
+            self.assertIn("定位到 3 个拖慢点", rep["text"])
+            self.assertNotIn("好的，我先为你整理交接包", rep["text"])
+
+            # 11B: wrap_handoff_prompt 自动带入原文并升级接棒指令
+            wrapped = handoff_create.wrap_handoff_prompt("# 交接包\n核心进度", cid, "系统维护", "", last_reply=rep["text"])
+            self.assertIn("上一窗口最后一次完整回复原文", wrapped)
+            self.assertIn("定位到 3 个拖慢点", wrapped)
+            self.assertIn("承接上一窗口最后一次完整回复", wrapped)
+
+            # 11C: handoff_create.py --dry-run 携带与 --no-last-reply 关闭
+            payload_md = self.root / "payload_v122.md"
+            payload_md.write_text("# 交接包\n简要上下文\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+            env["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
+            env["ANTIGRAVITY_CONVERSATION_ID"] = cid
+            cmd_on = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "handoff_create.py"), "--payload", str(payload_md), "--dry-run"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "handoff_create.py"), "--payload", str(payload_md), "--dry-run"]
+            p_on = subprocess.run(cmd_on, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+            self.assertEqual(p_on.returncode, 0, p_on.stderr)
+            d_on = json.loads(p_on.stdout)
+            self.assertTrue(d_on["last_reply_included"])
+            self.assertGreater(d_on["last_reply_chars"], 30)
+
+            p_off = subprocess.run(cmd_on + ["--no-last-reply"], capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+            self.assertEqual(p_off.returncode, 0, p_off.stderr)
+            d_off = json.loads(p_off.stdout)
+            self.assertFalse(d_off["last_reply_included"])
+
+            # 11D: 手动说“交接开新窗”时自动跳过口令，抓前一条业务答复
+            manual_cid = "bbbbbbbb-2222-3333-4444-555555555555"
+            m_dir = fake_brain / manual_cid / ".system_generated" / "logs"
+            m_dir.mkdir(parents=True, exist_ok=True)
+            m_lines = [
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1, "content": "方案 A 和方案 B 哪个更稳？"}, ensure_ascii=False),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "content": "推荐方案 A，延迟低且零回归风险。"}, ensure_ascii=False),
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 3, "content": "<USER_REQUEST>交接开新窗</USER_REQUEST>"}, ensure_ascii=False),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 4, "tool_calls": [{"name": "write_file", "args": {}}], "content": "正在打包交接..."}, ensure_ascii=False),
+            ]
+            (m_dir / "transcript.jsonl").write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+            m_rep = common.read_last_substantive_reply(manual_cid, max_chars=6000)
+            self.assertEqual(m_rep["step_index"], 2)
+            self.assertIn("推荐方案 A", m_rep["text"])
+
+            # 11E: manage_config 开关 include_last_reply
+            r_cfg = run_manage(["set", "--include-last-reply", "false"], self.data_dir)
+            self.assertFalse(r_cfg["config"]["include_last_reply"])
+        finally:
+            if old_brain is None:
+                os.environ.pop("AUTO_HANDOFF_BRAIN_DIR", None)
+            else:
+                os.environ["AUTO_HANDOFF_BRAIN_DIR"] = old_brain
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

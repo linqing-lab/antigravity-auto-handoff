@@ -51,6 +51,8 @@ def cmd_preset(name: str) -> int:
     new_cfg["archive_old_conversation"] = old_cfg.get("archive_old_conversation", True)
     new_cfg["archive_timing"] = old_cfg.get("archive_timing", "deferred")
     new_cfg["mode"] = old_cfg.get("mode", "hybrid")
+    if "include_last_reply" in old_cfg:
+        new_cfg["include_last_reply"] = old_cfg["include_last_reply"]
     path = save_config(new_cfg)
     print(
         json.dumps(
@@ -112,6 +114,9 @@ def cmd_set(args: argparse.Namespace) -> int:
     if args.tag_cold_titles is not None:
         cfg["idle_handoff"]["tag_cold_titles"] = args.tag_cold_titles == "true"
         changed.append(f"idle_handoff.tag_cold_titles={cfg['idle_handoff']['tag_cold_titles']}")
+    if args.include_last_reply is not None:
+        cfg["include_last_reply"] = args.include_last_reply == "true"
+        changed.append(f"include_last_reply={cfg['include_last_reply']}")
     if args.idle_gemini_min:
         cfg["idle_handoff"]["min_idle_minutes"]["gemini"] = int(args.idle_gemini_min)
         cfg["preset"] = "custom"
@@ -159,6 +164,7 @@ def main() -> int:
     p_set.add_argument("--idle-mode", choices=["after_warmup", "remind_only", "cold_block"])
     p_set.add_argument("--idle-require-miss", choices=["true", "false"])
     p_set.add_argument("--tag-cold-titles", choices=["true", "false"])
+    p_set.add_argument("--include-last-reply", choices=["true", "false"])
     p_set.add_argument("--idle-gemini-min", type=int)
     p_set.add_argument("--idle-claude-min", type=int)
 

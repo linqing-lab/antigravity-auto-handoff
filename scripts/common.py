@@ -303,6 +303,8 @@ def build_config_from_preset(preset_name: str = "5x") -> dict[str, Any]:
         "idle_handoff": copy.deepcopy(p["idle_handoff"]),
         "skip_subagents": True,
         "keep_handoff_archives": True,
+        "include_last_reply": True,
+        "last_reply_max_chars": 6000,
     }
 
 
@@ -537,3 +539,147 @@ def classify_model_family(model_name: str) -> tuple[str, str]:
 def format_k(tokens: int) -> str:
     """将 token 数量格式化为直观的 K 单位。"""
     return f"{tokens / 1000:.0f}K"
+
+
+def _is_handoff_notice_reply(text: str) -> bool:
+    """判断一段助手回复是否仅为交接跳转通知或简短过渡语，而非真正的业务答复。"""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if "conversation://" in s and any(
+        k in s for k in ("点击进入新接力窗口", "已自动建好接力新窗", "点击进入离线救援新窗口", "已达硬切线")
+    ):
+        return True
+    return False
+
+
+def _is_manual_handoff_command(text: str) -> bool:
+    """判断用户最后一句是否为简短的手动触发交接口令（例如“交接开新窗”）。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if "<USER_REQUEST>" in s:
+        import re
+
+        parts = re.findall(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", s, re.S)
+        if parts:
+            s = "\n".join(p.strip() for p in parts if p.strip()).strip()
+    if len(s) > 40:
+        return False
+    return any(k in s for k in ("交接开新窗", "趁热封箱", "换新窗", "开新窗交接", "hand off", "handoff"))
+
+
+def read_last_substantive_reply(
+    conv_id: str,
+    transcript_path: str = "",
+    max_chars: int = 6000,
+) -> dict[str, Any]:
+    """
+    纯本地提取旧窗口交接前的「最后一条实质 AI 回复原文」（防切窗或归档前用户没看清）。
+    优先读取同目录 transcript_full.jsonl（避免 compact 版截断），若不存在则回退 transcript.jsonl。
+    算法精准跳过：
+    1. Stop 钩子注入 `[AUTO-HANDOFF` 之后生成的过渡语/工具调用步；
+    2. 用户发“交接开新窗”手动口令之后的过渡语；
+    3. 仅包含新窗跳转链接的交接提示消息。
+    """
+    tp_str = find_transcript_path(conv_id, transcript_path)
+    if not tp_str:
+        return {"text": "", "step_index": 0, "timestamp": "", "truncated": False}
+
+    tp = pathlib.Path(tp_str)
+    full_tp = tp.parent / "transcript_full.jsonl"
+    target_path = full_tp if (full_tp.exists() and full_tp.is_file()) else tp
+
+    entries: list[dict[str, Any]] = []
+    try:
+        size = target_path.stat().st_size
+        read_limit = max(TAIL_READ_BYTES * 2, 524288)
+        with target_path.open("rb") as f:
+            if size > read_limit:
+                f.seek(size - read_limit)
+                f.readline()
+            chunk = f.read().decode("utf-8", errors="ignore")
+        for raw in chunk.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+    except Exception as e:
+        log_line(f"read_last_substantive_reply error: {e}")
+        return {"text": "", "step_index": 0, "timestamp": "", "truncated": False}
+
+    if not entries:
+        return {"text": "", "step_index": 0, "timestamp": "", "truncated": False}
+
+    # 1. 定位最后一个 [AUTO-HANDOFF 系统触发消息（且其后无新的真实用户输入）
+    cutoff_idx = len(entries)
+    last_user_idx = -1
+    last_user_text = ""
+    for i, obj in enumerate(entries):
+        typ = str(obj.get("type") or "")
+        src = str(obj.get("source") or "")
+        if typ == "USER_INPUT" and src != "SYSTEM":
+            last_user_idx = i
+            raw_u = obj.get("content") or obj.get("text") or obj.get("user_input") or ""
+            if isinstance(raw_u, list):
+                raw_u = "\n".join(str(x.get("text") if isinstance(x, dict) else x) for x in raw_u)
+            last_user_text = str(raw_u)
+
+    for i in range(len(entries) - 1, -1, -1):
+        obj = entries[i]
+        if str(obj.get("type") or "") == "SYSTEM_MESSAGE":
+            c = str(obj.get("content") or "")
+            if "[AUTO-HANDOFF" in c and i > last_user_idx:
+                cutoff_idx = i
+                break
+
+    # 2. 若未由 Stop 钩子触发，而是用户最后发了“交接开新窗”短口令，同样截断到该口令之前
+    if cutoff_idx == len(entries) and last_user_idx >= 0 and _is_manual_handoff_command(last_user_text):
+        cutoff_idx = last_user_idx
+
+    def _pick_from(slice_entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        fallback_with_tools: dict[str, Any] | None = None
+        for obj in reversed(slice_entries):
+            if str(obj.get("type") or "") != "PLANNER_RESPONSE":
+                continue
+            content = str(obj.get("content") or "").strip()
+            if not content or _is_handoff_notice_reply(content):
+                continue
+            # 优先选无 tool_calls 的正式最终答复；若无，则降级取带 tool_calls 的可见文本
+            if not obj.get("tool_calls"):
+                return obj
+            if fallback_with_tools is None:
+                fallback_with_tools = obj
+        return fallback_with_tools
+
+    chosen = _pick_from(entries[:cutoff_idx])
+    if chosen is None and cutoff_idx < len(entries):
+        chosen = _pick_from(entries)
+
+    if chosen is None:
+        return {"text": "", "step_index": 0, "timestamp": "", "truncated": False}
+
+    raw_text = str(chosen.get("content") or "").strip()
+    truncated = False
+    cap = max(int(max_chars or 6000), 500)
+    if len(raw_text) > cap:
+        head = int(cap * 0.72)
+        tail = max(cap - head - 48, 200)
+        raw_text = (
+            raw_text[:head].rstrip()
+            + "\n\n...（中段内容较长已节选省略，完整原记录可点顶部旧窗回溯链接查阅）...\n\n"
+            + raw_text[-tail:].lstrip()
+        )
+        truncated = True
+
+    return {
+        "text": raw_text,
+        "step_index": int(chosen.get("step_index") or 0),
+        "timestamp": str(chosen.get("created_at") or chosen.get("timestamp") or ""),
+        "truncated": truncated,
+    }
