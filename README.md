@@ -47,6 +47,8 @@
 
 **环境要求**：本机已安装 **Python 3.9+**（无需安装任何 pip 第三方库）。
 
+> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.0.0.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
+
 ### Windows 用户
 1. 解压压缩包到任意文件夹；
 2. 直接双击 **`一键安装.bat`**；
