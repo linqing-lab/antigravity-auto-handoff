@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Auto-Handoff 公共基础模块（scripts/common.py）
+负责：
+1. 跨平台数据目录与配置加载（支持 Pro / 5x / 20x 三档一键预设）；
+2. 跨端 transcript.jsonl 路径定位与尾部高效解析；
+3. 会话级原子状态读写与轻量日志轮转。
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import json
+import os
+import pathlib
+from typing import Any
+
+PLUGIN_ROOT = pathlib.Path(
+    os.environ.get("PLUGIN_ROOT") or pathlib.Path(__file__).resolve().parent.parent
+).resolve()
+
+TAIL_READ_BYTES = 262144  # 仅读取 transcript 尾部 256 KB，确保毫秒级响应
+
+# 针对不同订阅档位的三套推荐预设
+PRESETS: dict[str, dict[str, Any]] = {
+    "pro": {
+        "label": "Pro 极致省额档（卡在 200K 阶梯红线内，力保小额度池）",
+        "thresholds": {
+            "gemini": {"soft": 120000, "hard": 160000},
+            "claude": {"soft": 75000, "hard": 100000},
+            "default": {"soft": 95000, "hard": 130000},
+        },
+        "soft_repeat_step": 40000,
+        "idle_handoff": {
+            "enabled": True,
+            "mode": "after_warmup",
+            "require_cache_miss": True,
+            "cache_hit_threshold": 0.30,
+            "min_idle_minutes": {"gemini": 35, "claude": 10, "default": 25},
+            "min_tokens": {"gemini": 80000, "claude": 50000, "default": 65000},
+        },
+    },
+    "5x": {
+        "label": "5x 均衡推荐档（卡在 200K 临界线，兼顾连贯与高省额）",
+        "thresholds": {
+            "gemini": {"soft": 150000, "hard": 200000},
+            "claude": {"soft": 90000, "hard": 120000},
+            "default": {"soft": 120000, "hard": 160000},
+        },
+        "soft_repeat_step": 50000,
+        "idle_handoff": {
+            "enabled": True,
+            "mode": "after_warmup",
+            "require_cache_miss": True,
+            "cache_hit_threshold": 0.30,
+            "min_idle_minutes": {"gemini": 45, "claude": 15, "default": 30},
+            "min_tokens": {"gemini": 100000, "claude": 60000, "default": 80000},
+        },
+    },
+    "20x": {
+        "label": "20x 宽松大窗档（少打断长任务，主打防 320K+ 降智与失忆）",
+        "thresholds": {
+            "gemini": {"soft": 220000, "hard": 320000},
+            "claude": {"soft": 120000, "hard": 160000},
+            "default": {"soft": 160000, "hard": 220000},
+        },
+        "soft_repeat_step": 60000,
+        "idle_handoff": {
+            "enabled": True,
+            "mode": "after_warmup",
+            "require_cache_miss": True,
+            "cache_hit_threshold": 0.30,
+            "min_idle_minutes": {"gemini": 60, "claude": 20, "default": 40},
+            "min_tokens": {"gemini": 150000, "claude": 80000, "default": 120000},
+        },
+    },
+}
+
+
+def get_data_dir() -> pathlib.Path:
+    """
+    获取持久化数据目录（升级/重装插件不丢失配置与交接归档）。
+    统一固定在 ~/.gemini/config/auto-handoff-data，确保 install.py / hook_guard.py /
+    handoff_create.py / manage_config.py 四者读写同一份 config.json 与 state/，
+    避免仅在 hook 进程注入 PLUGIN_DATA 导致配置分裂。
+    """
+    env_override = os.environ.get("AUTO_HANDOFF_DATA_DIR", "").strip()
+    if env_override:
+        return pathlib.Path(env_override).expanduser().resolve()
+    return (pathlib.Path.home() / ".gemini" / "config" / "auto-handoff-data").resolve()
+
+
+def get_config_path() -> pathlib.Path:
+    return get_data_dir() / "config.json"
+
+
+def get_state_dir() -> pathlib.Path:
+    return get_data_dir() / "state"
+
+
+def get_archive_dir() -> pathlib.Path:
+    return get_data_dir() / "archives"
+
+
+def get_log_file() -> pathlib.Path:
+    return get_data_dir() / "logs" / "hook_guard.log"
+
+
+def build_config_from_preset(preset_name: str = "5x") -> dict[str, Any]:
+    """根据预设名构造完整默认配置字典。"""
+    key = (preset_name or "5x").strip().lower()
+    if key not in PRESETS:
+        key = "5x"
+    p = PRESETS[key]
+    return {
+        "enabled": True,
+        "preset": key,
+        "mode": "hybrid",
+        "archive_old_conversation": True,
+        "thresholds": copy.deepcopy(p["thresholds"]),
+        "soft_repeat_step": p["soft_repeat_step"],
+        "idle_handoff": copy.deepcopy(p["idle_handoff"]),
+        "skip_subagents": True,
+        "keep_handoff_archives": True,
+    }
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_config() -> dict[str, Any]:
+    """加载持久化配置；不存在时自动回退到默认 5x 均衡配置。"""
+    cfg = build_config_from_preset("5x")
+    cfg_path = get_config_path()
+    try:
+        if cfg_path.exists():
+            user_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(user_cfg, dict):
+                cfg = _deep_merge(cfg, user_cfg)
+    except Exception as e:
+        log_line(f"load_config error: {e}")
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> pathlib.Path:
+    """原子保存配置文件。"""
+    cfg_path = get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cfg_path)
+    return cfg_path
+
+
+def log_line(msg: str) -> None:
+    """写入轻量运行日志（超过 256 KB 自动截断防膨胀）。"""
+    try:
+        log_file = get_log_file()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if log_file.exists() and log_file.stat().st_size > 262144:
+            log_file.write_text("", encoding="utf-8")
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_file.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def load_state(conv_id: str) -> dict[str, Any]:
+    if not conv_id:
+        return {}
+    p = get_state_dir() / f"{conv_id}.json"
+    try:
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def save_state(conv_id: str, state: dict[str, Any]) -> None:
+    if not conv_id:
+        return
+    try:
+        sd = get_state_dir()
+        sd.mkdir(parents=True, exist_ok=True)
+        p = sd / f"{conv_id}.json"
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except Exception as e:
+        log_line(f"save_state error: {e}")
+
+
+def find_transcript_path(conv_id: str, hint_path: str = "") -> str:
+    """跨客户端形态（Antigravity 2.0 / IDE / CLI）定位当前会话的 transcript.jsonl。"""
+    if hint_path:
+        hp = pathlib.Path(hint_path)
+        if hp.exists() and hp.is_file():
+            return str(hp)
+    if not conv_id:
+        return ""
+    home = pathlib.Path.home()
+    for product_dir in ("antigravity", "antigravity-ide", "antigravity-cli"):
+        cand = home / ".gemini" / product_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        if cand.exists() and cand.is_file():
+            return str(cand)
+    return ""
+
+
+def parse_iso_timestamp(ts_str: str) -> datetime.datetime | None:
+    """将 ISO8601 时间字符串解析为带 UTC 时区的 datetime。"""
+    if not ts_str:
+        return None
+    s = ts_str.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def read_tail_planner_responses(transcript_path: str) -> list[dict[str, Any]]:
+    """从 transcript.jsonl 尾部 256 KB 提取所有 PLANNER_RESPONSE 记录（按时间顺序）。"""
+    if not transcript_path:
+        return []
+    p = pathlib.Path(transcript_path)
+    if not p.exists() or not p.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > TAIL_READ_BYTES:
+                f.seek(size - TAIL_READ_BYTES)
+                f.readline()  # 丢弃可能截断的首行
+            chunk = f.read().decode("utf-8", errors="ignore")
+        for raw in chunk.splitlines():
+            if '"PLANNER_RESPONSE"' not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if obj.get("type") != "PLANNER_RESPONSE":
+                continue
+            inp = int(obj.get("input_tokens") or 0)
+            cr = int(obj.get("cache_read_tokens") or 0)
+            out = int(obj.get("output_tokens") or 0)
+            ctx = inp + cr + out
+            if ctx <= 0:
+                continue
+            records.append(
+                {
+                    "input_tokens": inp,
+                    "cache_read_tokens": cr,
+                    "output_tokens": out,
+                    "total_in": inp + cr,
+                    "context_tokens": ctx,
+                    "model": str(obj.get("model") or ""),
+                    "step_index": int(obj.get("step_index") or 0),
+                    "timestamp": str(obj.get("timestamp") or obj.get("created_at") or ""),
+                }
+            )
+    except Exception as e:
+        log_line(f"read_tail_planner_responses error: {e}")
+    return records
+
+
+def classify_model_family(model_name: str) -> tuple[str, str]:
+    """根据模型标识归类阈值档位，返回 (family_key, 人类可读展示名)。"""
+    low = (model_name or "").lower()
+    if any(k in low for k in ("claude", "opus", "sonnet", "haiku")):
+        if "opus" in low:
+            return "claude", "Claude Opus"
+        if "sonnet" in low:
+            return "claude", "Claude Sonnet"
+        if "haiku" in low:
+            return "claude", "Claude Haiku"
+        return "claude", "Claude"
+    if "gemini" in low or low in ("pro", "flash", "flash_lite"):
+        if "neon" in low:
+            return "gemini", "Gemini 4 Neon"
+        if "carbon" in low:
+            return "gemini", "Gemini 4 Carbon"
+        if "hydrogen" in low:
+            return "gemini", "Gemini 4 Hydrogen"
+        return "gemini", "Gemini"
+    return "default", model_name or "当前模型"
+
+
+def format_k(tokens: int) -> str:
+    """将 token 数量格式化为直观的 K 单位。"""
+    return f"{tokens / 1000:.0f}K"

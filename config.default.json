@@ -1,0 +1,39 @@
+{
+  "enabled": true,
+  "preset": "5x",
+  "mode": "hybrid",
+  "archive_old_conversation": true,
+  "thresholds": {
+    "gemini": {
+      "soft": 150000,
+      "hard": 200000
+    },
+    "claude": {
+      "soft": 90000,
+      "hard": 120000
+    },
+    "default": {
+      "soft": 120000,
+      "hard": 160000
+    }
+  },
+  "soft_repeat_step": 50000,
+  "idle_handoff": {
+    "enabled": true,
+    "mode": "after_warmup",
+    "require_cache_miss": true,
+    "cache_hit_threshold": 0.30,
+    "min_idle_minutes": {
+      "gemini": 45,
+      "claude": 15,
+      "default": 30
+    },
+    "min_tokens": {
+      "gemini": 100000,
+      "claude": 60000,
+      "default": 80000
+    }
+  },
+  "skip_subagents": true,
+  "keep_handoff_archives": true
+}

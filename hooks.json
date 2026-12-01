@@ -1,0 +1,19 @@
+{
+  "auto-handoff-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_guard.py",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_guard.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
