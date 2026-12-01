@@ -23,7 +23,7 @@ PLUGIN_ROOT = pathlib.Path(
 
 TAIL_READ_BYTES = 262144  # 仅读取 transcript 尾部 256 KB，确保毫秒级响应
 
-# 针对不同订阅档位的三套推荐预设（v1.1.0：按实测缓存失效率拐点调优冷窗检查时间）
+# 针对不同订阅档位的三套推荐预设（v1.2.0：默认开启 cold_block 冷窗扣费前拦截 + 延迟安全归档）
 PRESETS: dict[str, dict[str, Any]] = {
     "pro": {
         "label": "Pro 极致省额档（卡在 200K 阶梯红线内，力保小额度池）",
@@ -35,7 +35,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "soft_repeat_step": 40000,
         "idle_handoff": {
             "enabled": True,
-            "mode": "after_warmup",
+            "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
             "min_idle_minutes": {"gemini": 25, "claude": 6, "default": 20},
@@ -53,7 +53,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "soft_repeat_step": 50000,
         "idle_handoff": {
             "enabled": True,
-            "mode": "after_warmup",
+            "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
             "min_idle_minutes": {"gemini": 30, "claude": 8, "default": 25},
@@ -71,7 +71,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "soft_repeat_step": 60000,
         "idle_handoff": {
             "enabled": True,
-            "mode": "after_warmup",
+            "mode": "cold_block",
             "require_cache_miss": True,
             "cache_hit_threshold": 0.30,
             "min_idle_minutes": {"gemini": 30, "claude": 10, "default": 25},
@@ -115,6 +115,97 @@ def get_log_file() -> pathlib.Path:
     return get_data_dir() / "logs" / "hook_guard.log"
 
 
+def get_pending_archives_path() -> pathlib.Path:
+    return get_data_dir() / "pending_archives.json"
+
+
+def get_latest_blocked_path() -> pathlib.Path:
+    return get_data_dir() / "latest_blocked.json"
+
+
+def _write_json_atomic(path: pathlib.Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_pending_archives() -> dict[str, dict[str, Any]]:
+    """读取待延迟归档的旧窗口队列（key=old_cid）。"""
+    p = get_pending_archives_path()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        log_line(f"load_pending_archives error: {e}")
+    return {}
+
+
+def save_pending_archives(queue: dict[str, dict[str, Any]]) -> None:
+    try:
+        _write_json_atomic(get_pending_archives_path(), queue)
+    except Exception as e:
+        log_line(f"save_pending_archives error: {e}")
+
+
+def enqueue_pending_archive(old_cid: str, new_cid: str, new_title: str) -> None:
+    if not old_cid:
+        return
+    queue = load_pending_archives()
+    queue[old_cid] = {
+        "old_cid": old_cid,
+        "new_cid": new_cid,
+        "new_title": new_title,
+        "queued_at": get_now_utc().isoformat(),
+    }
+    save_pending_archives(queue)
+
+
+def remove_pending_archive(old_cid: str) -> None:
+    if not old_cid:
+        return
+    queue = load_pending_archives()
+    if old_cid in queue:
+        queue.pop(old_cid, None)
+        save_pending_archives(queue)
+
+
+def load_latest_blocked() -> dict[str, Any]:
+    """读取最近一次被 0-Token 拦截的窗口与用户原话。"""
+    p = get_latest_blocked_path()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        log_line(f"load_latest_blocked error: {e}")
+    return {}
+
+
+def save_latest_blocked(record: dict[str, Any]) -> None:
+    try:
+        _write_json_atomic(get_latest_blocked_path(), record)
+    except Exception as e:
+        log_line(f"save_latest_blocked error: {e}")
+
+
+def clear_latest_blocked(match_conv_id: str = "") -> None:
+    p = get_latest_blocked_path()
+    if not p.exists():
+        return
+    try:
+        if match_conv_id:
+            cur = load_latest_blocked()
+            if cur.get("conv_id") != match_conv_id and cur.get("target_new_cid") != match_conv_id:
+                return
+        p.unlink(missing_ok=True)
+    except Exception as e:
+        log_line(f"clear_latest_blocked error: {e}")
+
+
 def build_config_from_preset(preset_name: str = "5x") -> dict[str, Any]:
     """根据预设名构造完整默认配置字典。"""
     key = (preset_name or "5x").strip().lower()
@@ -126,6 +217,7 @@ def build_config_from_preset(preset_name: str = "5x") -> dict[str, Any]:
         "preset": key,
         "mode": "hybrid",
         "archive_old_conversation": True,
+        "archive_timing": "deferred",
         "thresholds": copy.deepcopy(p["thresholds"]),
         "soft_repeat_step": p["soft_repeat_step"],
         "idle_handoff": copy.deepcopy(p["idle_handoff"]),

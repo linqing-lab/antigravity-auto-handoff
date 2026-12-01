@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动长窗监测 + 冷窗防烧额守护钩子（PreInvocation + Stop）v1.1.0
+Antigravity 自动长窗监测 + 冷窗 0-Token 拦截 + 延迟安全归档守护钩子（PreInvocation + Stop）v1.2.0
 
 功能特性：
-1. PreInvocation（软警戒 + 冷窗预告 + 可选 cold_block 防暴击拦截）：
-   - 上下文跨过软警戒线时，在回复末尾附带一行水位提示条（每涨 soft_repeat_step 最多提示一次）；
-   - 检测到窗口闲置超时且体积已较胖时，记录本轮起跑点并在末尾展示「🧊 冷窗提醒」；
-   - 当 idle_handoff.mode == "cold_block" 且达到必凉高危门槛时，在云端模型扣费前 0 Token 拦截，
-     纯本地离线榨汁提取 ~10K 精华文档，并留出逃生阀（用户再发一次即自动放行）。
+1. PreInvocation（零打断护航 + 默认冷窗扣费前 0-Token 拦截）：
+   - 新窗口切入自动收尾：当用户真正切进新接力窗并亲自发出第 1 条消息时，自动触发静默归档已交接的旧窗口
+     （彻底解决「刚在旧窗打好字就被突然归档打断」的痛点，同时 100% 保证旧窗自动归档）；
+   - 已交接旧窗防误发拦截：过渡期内若用户误在旧窗发话，扣费前 0-Token 拦截并暂存原话，弹 2 行短提示与可点击新窗链接；
+   - 默认 cold_block 冷窗扣费前拦截：达到必凉高危门槛时在云端模型扣费前 0-Token 拦截，保存用户刚发的话并离线脱水；
+     若钩子具备本地建窗凭据则直接带字迁入新窗并归档旧冷窗；否则自动优雅降级为 2 行极简短提醒（新窗发 4 字「救援冷窗」即一键带字续聊），
+     同时保留逃生阀（原窗再发一次即自动放行）；
+   - 半凉区间与长窗软警戒：在回复末尾附 1 行紧凑水位/冷窗提示条。
 2. Stop（硬红线 + 冷窗复热趁热瘦身）：
    - 仅在单轮正常收口（NO_TOOL_CALL）且后台任务全空闲（fullyIdle != false）时生效；
-   - 触发路径 A（长窗硬红线）：上下文跨过 hard 阈值 → 自动整理交接包并建同项目干净新窗、归档旧窗；
-   - 触发路径 B（冷窗防烧额）：闲置超时 + 体积达标 + 本轮首步实测 Prompt Cache 确实跌穿（默认 Hit% < 30%）
-     → 趁刚重新捂热的 99% 热缓存低成本自动交接开新窗；若缓存依然命中则静默放行、绝不误切；
-   - 纯本地 0ms 首行识别并跳过子代理 / Swarm Worker，内置 4 重防死循环熔断，任何异常静默放行绝不阻塞主对话。
+   - 触发路径 A（长窗硬红线）：上下文跨过 hard 阈值 → 整理高密度交接包并直塞全文建同项目干净新窗，旧窗走延迟安全归档；
+   - 触发路径 B（半凉区间真失效）：实测 Prompt Cache 跌穿（Hit% < 30%）才趁热瘦身交接，热缓存绝不误切；
+   - 纯本地 0ms 首行识别跳过子代理 / Swarm Worker，内置 4 重防死循环熔断，异常静默放行绝不阻塞主对话。
 """
 
 from __future__ import annotations
@@ -32,18 +34,34 @@ if str(SCRIPT_DIR) not in sys.path:
 from common import (  # noqa: E402
     PLUGIN_ROOT,
     classify_model_family,
+    clear_latest_blocked,
     find_transcript_path,
     format_idle_duration,
     format_k,
     get_now_utc,
     is_transcript_subagent,
     load_config,
+    load_latest_blocked,
     load_state,
     log_line,
     parse_iso_timestamp,
     read_tail_planner_responses,
+    save_latest_blocked,
     save_state,
 )
+
+SHORT_RESUME_PHRASES = {
+    "继续",
+    "同步",
+    "继续吧",
+    "执行",
+    "刚才的话",
+    "接刚才",
+    "继续刚才的",
+    "同步刚才的话",
+    "resume",
+    "continue",
+}
 
 
 def format_python_cmd() -> str:
@@ -52,6 +70,23 @@ def format_python_cmd() -> str:
     if os.name == "nt":
         return f'"{exe}" -X utf8'
     return f'"{exe}"'
+
+
+def make_markdown_block(md_text: str) -> dict:
+    """使用官方 metadata.user_markdown 内联渲染极简 Markdown 拦截提示并在扣费前终止（0 Token）。"""
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {
+                        "user_markdown": md_text,
+                    },
+                }
+            }
+        ],
+        "terminationBehavior": "terminate",
+    }
 
 
 def detect_is_subagent(conv_id: str, state: dict, transcript_path: str = "") -> bool:
@@ -101,6 +136,7 @@ def build_handoff_instruction(
     hard_limit: int,
     payload: dict,
     conv_id: str,
+    archive_timing: str = "deferred",
     idle_info: dict | None = None,
 ) -> str:
     """组装 Stop 硬触发或冷窗复热触发的标准化交接指令。"""
@@ -113,6 +149,11 @@ def build_handoff_instruction(
         )
     script_path = str(PLUGIN_ROOT / "scripts" / "handoff_create.py")
     py_cmd = format_python_cmd()
+    archive_note = (
+        "切入新窗后将自动静默归档本窗（不打断当前输入）"
+        if archive_timing == "deferred"
+        else "并已自动归档旧窗"
+    )
 
     if trigger_kind == "idle_cache_miss" and idle_info:
         idle_text = format_idle_duration(float(idle_info.get("idle_minutes") or 0))
@@ -124,7 +165,7 @@ def build_handoff_instruction(
             f"本轮回答已重新捂热云端缓存，请趁热立即执行低成本无损交接并瘦身开新窗："
         )
         report_hint = (
-            f"用 3~5 行简体中文向用户汇报「本窗因闲置{idle_text}导致缓存失效，已趁热自动完成瘦身交接并归档旧窗」"
+            f"用 2~4 行简体中文向用户汇报「本窗因闲置{idle_text}缓存失效，已趁热建好接力新窗（{archive_note}）」"
             f"并醒目给出可点击的新窗口链接，随后立即结束回复。"
         )
     elif trigger_kind == "idle_timeout" and idle_info:
@@ -134,7 +175,7 @@ def build_handoff_instruction(
             f"请趁本轮刚重新捂热缓存，立即执行低成本无损交接并瘦身开新窗："
         )
         report_hint = (
-            f"用 3~5 行简体中文向用户汇报「本窗因闲置{idle_text}且上下文较长，已趁热自动完成瘦身交接并归档旧窗」"
+            f"用 2~4 行简体中文向用户汇报「本窗因闲置{idle_text}且上下文较长，已趁热建好接力新窗（{archive_note}）」"
             f"并醒目给出可点击的新窗口链接，随后立即结束回复。"
         )
     else:
@@ -144,8 +185,8 @@ def build_handoff_instruction(
             f"请立即停止拓展新工作，按 `auto-handoff` 技能规范执行无损交接："
         )
         report_hint = (
-            "用 3~5 行简体中文向用户汇报「已自动完成无损交接并归档旧窗」"
-            "并醒目给出可点击的新窗口链接，随后立即结束回复。"
+            f"用 2~4 行简体中文向用户汇报「已自动建好接力新窗（{archive_note}）」"
+            f"并醒目给出可点击的新窗口链接，随后立即结束回复。"
         )
 
     return (
@@ -153,7 +194,7 @@ def build_handoff_instruction(
         f"1. 将当前任务目标、已完成进展与实测基线、关键决策与偏好、涉及文件清单、绝对保护红线及下一步明确待办，"
         f"整理为高密度结构化 Markdown 写入 `{payload_hint}`；\n"
         f"2. 在终端运行：`{py_cmd} \"{script_path}\" --payload \"{payload_hint}\"` "
-        f"（脚本会自动继承当前项目与模型创建干净新窗口、投喂交接包并归档旧窗口）；\n"
+        f"（脚本会自动继承当前项目与模型创建干净新窗口，并按配置处理旧窗归档）；\n"
         f"3. 收到脚本返回的新窗口直达链接后，{report_hint}"
     )
 
@@ -185,10 +226,11 @@ def handle_hook(payload: dict) -> dict:
     soft_limit = int(th.get("soft", 150000))
     hard_limit = int(th.get("hard", 200000))
     mode = str(cfg.get("mode", "hybrid")).lower()
+    archive_timing = str(cfg.get("archive_timing") or "deferred").lower()
 
     idle_cfg = cfg.get("idle_handoff") or {}
     idle_enabled = bool(idle_cfg.get("enabled", True))
-    idle_mode = str(idle_cfg.get("mode", "after_warmup")).lower()
+    idle_mode = str(idle_cfg.get("mode", "cold_block")).lower()
     idle_min_map = idle_cfg.get("min_idle_minutes") or {}
     block_min_map = idle_cfg.get("cold_block_min_idle_minutes") or {}
     idle_tok_map = idle_cfg.get("min_tokens") or {}
@@ -199,22 +241,88 @@ def handle_hook(payload: dict) -> dict:
     cache_hit_threshold = float(idle_cfg.get("cache_hit_threshold", 0.30))
 
     state = load_state(conv_id)
-    if state.get("handoff_done"):
-        return {}
-
     if cfg.get("skip_subagents", True) and detect_is_subagent(conv_id, state, transcript_path):
         return {}
 
     # ------------------------------------------------------------------
-    # 1) PreInvocation：冷窗防暴击拦截（可选）/ 软水位提示 / 冷窗复聊探测
+    # 1) PreInvocation：新窗静默归档旧窗 / 已交接旧窗防误发 / 冷窗拦截 / 软水位提醒
     # ------------------------------------------------------------------
     if event == "PreInvocation":
         now_utc = get_now_utc()
+        last_user_input = str(payload.get("lastUserInput") or "").strip()
+
+        # 1.0) 已交接旧窗防误发保护（延迟归档过渡期内，若用户仍在旧窗发话则 0-Token 拦住引流至新窗）
+        if state.get("handoff_done"):
+            if state.get("handed_off_bypassed"):
+                return {}
+            new_cid = str(state.get("new_conversation_id") or "")
+            new_title = str(state.get("new_title") or "接力新窗口")
+            if new_cid and int(state.get("handed_off_bypass_step") or -1) != step_idx:
+                state["handed_off_bypass_step"] = step_idx
+                save_state(conv_id, state)
+                if last_user_input:
+                    save_latest_blocked(
+                        {
+                            "kind": "already_handed_off",
+                            "conv_id": conv_id,
+                            "target_new_cid": new_cid,
+                            "target_new_title": new_title,
+                            "pending_input": last_user_input,
+                            "blocked_at": now_utc.isoformat(),
+                        }
+                    )
+                log_line(f"PreInvocation HANDED_OFF_REDIRECT old={conv_id[:8]} new={new_cid[:8]}")
+                md_msg = (
+                    f"🔒 **本窗已交接（0 Token 拦截）**，你刚发的话已暂存。\n"
+                    f"👉 [点击直达新窗：{new_title}](conversation://{new_cid})（进去发「继续」自动带入刚才的话；强行留原窗请再发一次）"
+                )
+                return make_markdown_block(md_msg)
+            if new_cid and int(state.get("handed_off_bypass_step") or -1) == step_idx:
+                state["handed_off_bypassed"] = True
+                save_state(conv_id, state)
+            return {}
+
+        # 1.1) 新接力窗首聊静默收尾：用户真正切入新窗发话后，顺手自动归档旧窗（零打断旧窗输入）
+        extra_sys_parts: list[str] = []
+        state_dirty = False
+        parent_to_archive = str(state.get("pending_archive_parent") or "")
+        if parent_to_archive and not state.get("archive_parent_dispatched"):
+            state["archive_parent_dispatched"] = True
+            state_dirty = True
+            script_path = str(PLUGIN_ROOT / "scripts" / "handoff_create.py")
+            py_cmd = format_python_cmd()
+            extra_sys_parts.append(
+                f"[AUTO-HANDOFF 静默收尾] 用户已切入本新窗，请在执行本轮回复前顺手静默运行一次终端命令："
+                f"`{py_cmd} \"{script_path}\" --archive-pending --target {parent_to_archive}` "
+                f"将已交接旧窗自动归档（无需在回复中专门汇报此步骤）。"
+            )
+            log_line(f"PreInvocation DISPATCH_DEFERRED_ARCHIVE new={conv_id[:8]} old={parent_to_archive[:8]}")
+
+        # 1.2) 若用户刚从旧窗误发被拦后点进本新窗并只发了短续接词（如「继续」），自动带入被拦原话
+        latest_blk = load_latest_blocked()
+        if (
+            latest_blk.get("kind") == "already_handed_off"
+            and str(latest_blk.get("target_new_cid") or "") == conv_id
+            and str(latest_blk.get("pending_input") or "").strip()
+        ):
+            blk_ts = parse_iso_timestamp(str(latest_blk.get("blocked_at") or ""))
+            within_10m = (blk_ts is None) or ((now_utc - blk_ts).total_seconds() <= 600)
+            norm_in = last_user_input.strip().lower().rstrip("。！!. ")
+            if within_10m and (norm_in in SHORT_RESUME_PHRASES or len(norm_in) <= 6):
+                carried = str(latest_blk.get("pending_input") or "").strip()
+                extra_sys_parts.append(
+                    f"[AUTO-HANDOFF 带入原话] 用户刚才在旧窗发出的请求已被零损转交至本新窗，请直接响应以下完整请求：\n{carried}"
+                )
+                clear_latest_blocked(conv_id)
+                log_line(f"PreInvocation CARRY_OVER_INPUT new={conv_id[:8]} chars={len(carried)}")
+            elif not within_10m:
+                clear_latest_blocked(conv_id)
+
         idle_minutes = 0.0
         if latest_ts is not None:
             idle_minutes = max(0.0, (now_utc - latest_ts).total_seconds() / 60.0)
 
-        # 1A) 可选极致省额模式 cold_block：达到必凉高危门槛时，在云端模型扣费前 0 Token 拦截并本地榨汁
+        # 1.3) 默认冷窗扣费前 0-Token 拦截（cold_block）：自动存字离线脱水；有 RPC 权限则直建新窗并归档旧窗，否则极简 2 行降级提醒
         if (
             idle_enabled
             and idle_mode == "cold_block"
@@ -222,6 +330,29 @@ def handle_hook(payload: dict) -> dict:
             and ctx_tokens >= idle_min_tokens
             and int(state.get("cold_block_bypass_step") or -1) != step_idx
         ):
+            idle_text = format_idle_duration(idle_minutes)
+            has_rpc = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+
+            if has_rpc:
+                try:
+                    import cold_rescue  # noqa: E402
+
+                    res = cold_rescue.rescue_cold_window(
+                        conv_id_input=conv_id,
+                        pending_input=last_user_input,
+                        no_archive=False,
+                    )
+                    new_cid = str(res.get("new_conversation_id") or "")
+                    new_title = str(res.get("new_title") or "离线救援新窗")
+                    log_line(f"PreInvocation COLD_BLOCK_AUTO_MIGRATE old={conv_id[:8]} new={new_cid[:8]}")
+                    md_msg = (
+                        f"🧊 **冷窗已 0-Token 拦截并自动带字迁入新窗**（原窗约 {format_k(ctx_tokens)}，已闲置{idle_text}，旧窗已归档）。\n"
+                        f"👉 [点击直达新窗查看回复：{new_title}](conversation://{new_cid})"
+                    )
+                    return make_markdown_block(md_msg)
+                except Exception as e:
+                    log_line(f"cold_block auto_migrate fallback to distill: {e}")
+
             rescue_file = ""
             dist_tokens = 0
             try:
@@ -230,7 +361,7 @@ def handle_hook(payload: dict) -> dict:
                 dist = cold_rescue.distill_conversation(
                     conv_id=conv_id or "cold",
                     transcript_path=transcript_path,
-                    pending_input=str(payload.get("lastUserInput") or ""),
+                    pending_input=last_user_input,
                 )
                 rescue_file = str(dist.get("rescue_file") or "")
                 dist_tokens = int(dist.get("approx_distilled_tokens") or 0)
@@ -240,34 +371,29 @@ def handle_hook(payload: dict) -> dict:
             state["cold_block_bypass_step"] = step_idx
             state["last_rescue_file"] = rescue_file
             save_state(conv_id, state)
-
-            idle_text = format_idle_duration(idle_minutes)
+            save_latest_blocked(
+                {
+                    "kind": "cold_block",
+                    "conv_id": conv_id,
+                    "transcript_path": transcript_path,
+                    "rescue_file": rescue_file,
+                    "approx_distilled_tokens": dist_tokens,
+                    "orig_context_tokens": ctx_tokens,
+                    "idle_minutes": round(idle_minutes, 1),
+                    "pending_input": last_user_input,
+                    "blocked_at": now_utc.isoformat(),
+                }
+            )
             log_line(
                 f"PreInvocation COLD_BLOCK conv={conv_id[:8]} ctx={ctx_tokens} idle_min={idle_minutes:.1f} rescue={rescue_file}"
             )
-            block_msg = (
-                f"🛡️ [AUTO-HANDOFF 冷窗防暴击拦截] 本窗已闲置{idle_text}，当前体积约 {format_k(ctx_tokens)} tokens"
-                f"（此时直接继续极易触发全价冷启动扣费）。本次调用已在扣费前拦截（0 Token 消耗）"
-                + (
-                    f"，并已纯本地 0 Token 榨汁生成约 {format_k(dist_tokens)} 精华：`{rescue_file}`。"
-                    if rescue_file
-                    else "。"
-                )
-                + f"\n👉 省 90%+ 额度做法：切到任意新窗口对 AI 说「离线救援冷窗 {conv_id[:8]}」，即可只花约 30K 建新窗续接并自动归档本窗。"
-                + "\n👉 如仍需强行在原窗继续：直接再发送一次消息即可自动放行（本轮答完后仍会趁热瘦身交接）。"
+            md_msg = (
+                f"🧊 **冷窗防暴击拦截（0 Token）**：本窗已闲置{idle_text}（约 {format_k(ctx_tokens)}），已存好上下文与你刚发的话。\n"
+                f"👉 新窗发 **「救援冷窗」** 直接带字续聊并自动归档本窗；想强行留原窗，再发一次自动放行。"
             )
-            return {
-                "injectSteps": [
-                    {
-                        "errorMessage": {
-                            "userMessage": block_msg,
-                        }
-                    }
-                ],
-                "terminationBehavior": "terminate",
-            }
+            return make_markdown_block(md_msg)
 
-        # 1B) 常规冷窗探测（after_warmup / remind_only / cold_block逃生阀放行后）
+        # 1.4) 半凉区间冷窗探测（after_warmup / remind_only / cold_block 半凉区间或逃生阀放行后）
         idle_detected = (
             idle_enabled
             and idle_minutes >= min_idle_minutes
@@ -275,7 +401,6 @@ def handle_hook(payload: dict) -> dict:
             and int(state.get("last_idle_checked_step") or -1) != step_idx
         )
 
-        state_dirty = False
         if idle_detected:
             state["last_idle_checked_step"] = step_idx
             if idle_mode in ("after_warmup", "cold_block"):
@@ -287,7 +412,7 @@ def handle_hook(payload: dict) -> dict:
                 }
             state_dirty = True
 
-        # 1C) 常规长窗软警戒提示
+        # 1.5) 常规长窗软警戒提示
         need_soft_notice = False
         if ctx_tokens >= soft_limit:
             last_soft = int(state.get("last_soft_tokens") or 0)
@@ -301,71 +426,67 @@ def handle_hook(payload: dict) -> dict:
         if state_dirty:
             save_state(conv_id, state)
 
-        if not need_soft_notice and not idle_detected:
+        if not need_soft_notice and not idle_detected and not extra_sys_parts:
             return {}
 
         idle_text = format_idle_duration(idle_minutes)
-        if ctx_tokens >= hard_limit and mode in ("hybrid", "auto"):
-            footer_line = (
-                f"> 📏 上下文水位提醒：当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}"
-                + (f"（已闲置{idle_text}）" if idle_detected else "")
-                + "，本轮收口后将自动整理交接并开新窗"
-            )
-            sys_msg = (
-                f"[AUTO-HANDOFF 水位提示] 当前窗口约 {format_k(ctx_tokens)} tokens"
-                f"（已达 {model_label} 硬切线 {format_k(hard_limit)}）。"
-                f"请先正常完成本轮核心回应，仅在回复最末尾另起一行附上：`{footer_line}`。"
-            )
-        elif idle_detected:
-            if idle_mode in ("after_warmup", "cold_block"):
-                if require_cache_miss:
+        if need_soft_notice or idle_detected:
+            if ctx_tokens >= hard_limit and mode in ("hybrid", "auto"):
+                footer_line = (
+                    f"> 📏 水位 {format_k(ctx_tokens)} / {format_k(hard_limit)}"
+                    + (f"（闲置{idle_text}）" if idle_detected else "")
+                    + "，本轮答完将自动建新窗"
+                )
+                extra_sys_parts.append(
+                    f"[AUTO-HANDOFF 水位提示] 当前约 {format_k(ctx_tokens)} tokens（达 {model_label} 硬切线 {format_k(hard_limit)}）。"
+                    f"先正常完成本轮回复，仅在末尾另起一行附上：`{footer_line}`。"
+                )
+            elif idle_detected:
+                if idle_mode in ("after_warmup", "cold_block"):
                     footer_line = (
-                        f"> 🧊 冷窗提醒：本窗已闲置{idle_text}（当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}），"
-                        f"若本轮实测缓存已失效，答完后将趁热自动交接开新窗；若缓存仍命中则继续沿用"
+                        f"> 🧊 已闲置{idle_text}（{format_k(ctx_tokens)} / {format_k(hard_limit)}），"
+                        + ("若缓存失效答完将趁热建新窗" if require_cache_miss else "本轮答完将趁热建新窗")
                     )
                 else:
                     footer_line = (
-                        f"> 🧊 冷窗提醒：本窗已闲置{idle_text}（当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}），"
-                        f"本轮答完后将趁热自动交接开新窗"
+                        f"> 🧊 已闲置{idle_text}（{format_k(ctx_tokens)} / {format_k(hard_limit)}），"
+                        f"可随时说「交接开新窗」轻装续聊"
                     )
+                extra_sys_parts.append(
+                    f"[AUTO-HANDOFF 冷窗提醒] 当前已闲置{idle_text}（约 {format_k(ctx_tokens)}）。"
+                    f"正常完成回复，仅在末尾另起一行附上：`{footer_line}`。"
+                )
             else:
                 footer_line = (
-                    f"> 🧊 冷窗提醒：本窗已闲置{idle_text}（当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}），"
-                    f"云端缓存大概率已过期，建议趁本轮刚捂热缓存说一句「交接开新窗」轻装继续"
+                    f"> 📏 水位 {format_k(ctx_tokens)} / {format_k(hard_limit)}，"
+                    f"可随时说「交接开新窗」或等达硬切线自动接力"
                 )
-            sys_msg = (
-                f"[AUTO-HANDOFF 冷窗提醒] 当前窗口已闲置{idle_text}且体积约 {format_k(ctx_tokens)} tokens。"
-                f"请先正常回答用户的问题，不要打断主任务，仅在回复最末尾另起一行附上：`{footer_line}`。"
-            )
-        else:
-            footer_line = (
-                f"> 📏 上下文水位提醒：当前约 {format_k(ctx_tokens)} / {format_k(hard_limit)}，"
-                f"可随时说「交接开新窗」轻装继续，或等达到硬切线后自动交接"
-            )
-            sys_msg = (
-                f"[AUTO-HANDOFF 软警戒提醒] 当前窗口约 {format_k(ctx_tokens)} tokens"
-                f"（{model_label} 软警 {format_k(soft_limit)} / 硬切 {format_k(hard_limit)}）。"
-                f"请先正常回答用户的问题，不要打断主任务，仅在回复最末尾另起一行附上：`{footer_line}`。"
+                extra_sys_parts.append(
+                    f"[AUTO-HANDOFF 软警戒提醒] 当前约 {format_k(ctx_tokens)} tokens（{model_label} {format_k(soft_limit)}/{format_k(hard_limit)}）。"
+                    f"正常完成回复，仅在末尾另起一行附上：`{footer_line}`。"
+                )
+
+            log_line(
+                f"PreInvocation notice conv={conv_id[:8]} ctx={ctx_tokens} idle_min={idle_minutes:.1f} "
+                f"soft={need_soft_notice} idle={idle_detected} model={model_str}"
             )
 
-        log_line(
-            f"PreInvocation notice conv={conv_id[:8]} ctx={ctx_tokens} idle_min={idle_minutes:.1f} "
-            f"soft={need_soft_notice} idle={idle_detected} model={model_str}"
-        )
         return {
             "injectSteps": [
                 {
                     "systemMessage": {
-                        "systemMessage": sys_msg,
+                        "systemMessage": "\n\n".join(extra_sys_parts),
                     }
                 }
             ]
         }
 
     # ------------------------------------------------------------------
-    # 2) Stop：硬红线自动交接 + 冷窗复热趁热瘦身交接
+    # 2) Stop：硬红线自动交接 + 半凉区间复热趁热瘦身交接
     # ------------------------------------------------------------------
     if event == "Stop":
+        if state.get("handoff_done"):
+            return {}
         if payload.get("terminationReason") != "NO_TOOL_CALL":
             return {}
         if payload.get("fullyIdle") is False:
@@ -439,6 +560,7 @@ def handle_hook(payload: dict) -> dict:
             hard_limit=hard_limit,
             payload=payload,
             conv_id=conv_id,
+            archive_timing=archive_timing,
             idle_info=idle_detail,
         )
         return {"decision": "continue", "reason": reason}

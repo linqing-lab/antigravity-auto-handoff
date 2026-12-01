@@ -3,6 +3,7 @@
   "preset": "5x",
   "mode": "hybrid",
   "archive_old_conversation": true,
+  "archive_timing": "deferred",
   "thresholds": {
     "gemini": {
       "soft": 150000,
@@ -20,7 +21,7 @@
   "soft_repeat_step": 50000,
   "idle_handoff": {
     "enabled": true,
-    "mode": "after_warmup",
+    "mode": "cold_block",
     "require_cache_miss": true,
     "cache_hit_threshold": 0.30,
     "min_idle_minutes": {

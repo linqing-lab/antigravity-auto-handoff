@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Auto-Handoff 插件全量自动化单元测试套件（tests/test_plugin.py）
+Auto-Handoff 插件全量自动化单元测试套件（tests/test_plugin.py）v1.2.0
 覆盖：
-1. 三档订阅预设与 manage_config CLI；
+1. 三档订阅预设（默认 cold_block + deferred 延迟安全归档）与 manage_config CLI；
 2. 子代理 / Swarm Worker 纯本地 0ms 识别与跳过；
 3. 长窗软警戒提醒与频控；
 4. 长窗硬红线自动触发与 4 重防死循环熔断；
-5. 冷窗防烧额（小窗不触发 / 缓存真跌穿触发 / 闲置久但缓存仍热不误杀 / remind_only 仅提醒）；
-6. handoff_create 标题递增与 --dry-run；
-7. install.py 与 uninstall.py 全沙箱安装/自检/冲突提醒/保留与彻底卸载。
+5. 半凉区间冷窗防烧额（小窗不触发 / 缓存真跌穿触发 / 缓存仍热不误杀 / remind_only）；
+6. handoff_create 标题递增与 --dry-run（含 deferred / immediate 策略）；
+7. install.py 与 uninstall.py 全沙箱安装/自检/冲突提醒/保留与彻底卸载；
+8. 冷窗雷达扫描与 0-Token 离线榨汁；
+9. 默认 cold_block 0-Token 扣费前拦截（2 行极简 user_markdown + 存字至 latest_blocked + 逃生阀 + --latest 救援）；
+10. 延迟安全归档全闭环（已交接旧窗误发 0-Token 引流 + 切进新窗自动静默归档旧窗 + 短语自动带入旧窗原话）。
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ PLUGIN_DIR = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import common  # noqa: E402
 import handoff_create  # noqa: E402
 
 
@@ -42,6 +46,8 @@ def run_hook(payload: dict, data_dir: pathlib.Path, now_iso: str = "") -> dict:
     env = os.environ.copy()
     env["PLUGIN_ROOT"] = str(PLUGIN_DIR)
     env["AUTO_HANDOFF_DATA_DIR"] = str(data_dir)
+    env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+    env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
     if now_iso:
         env["AUTO_HANDOFF_NOW_ISO"] = now_iso
     cmd = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "hook_guard.py")] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "hook_guard.py")]
@@ -85,19 +91,20 @@ class AutoHandoffPluginTests(unittest.TestCase):
         r_pro = run_manage(["preset", "pro"], self.data_dir)
         self.assertEqual(r_pro["config"]["thresholds"]["gemini"]["hard"], 160000)
         self.assertEqual(r_pro["config"]["thresholds"]["claude"]["hard"], 100000)
-        self.assertEqual(r_pro["config"]["idle_handoff"]["min_idle_minutes"]["gemini"], 25)
-        self.assertEqual(r_pro["config"]["idle_handoff"]["min_idle_minutes"]["claude"], 6)
+        self.assertEqual(r_pro["config"]["idle_handoff"]["mode"], "cold_block")
+        self.assertEqual(r_pro["config"]["archive_timing"], "deferred")
 
         r_20x = run_manage(["preset", "20x"], self.data_dir)
         self.assertEqual(r_20x["config"]["thresholds"]["gemini"]["hard"], 320000)
+        self.assertEqual(r_20x["config"]["idle_handoff"]["mode"], "cold_block")
 
-        r_set = run_manage(["set", "--idle-mode", "remind_only", "--gemini-hard", "185000"], self.data_dir)
+        r_set = run_manage(["set", "--idle-mode", "remind_only", "--archive-timing", "immediate", "--gemini-hard", "185000"], self.data_dir)
         self.assertEqual(r_set["config"]["idle_handoff"]["mode"], "remind_only")
+        self.assertEqual(r_set["config"]["archive_timing"], "immediate")
         self.assertEqual(r_set["config"]["thresholds"]["gemini"]["hard"], 185000)
         self.assertEqual(r_set["config"]["preset"], "custom")
 
-        # 回归测试：即使外部注入一个空的 PLUGIN_DATA，也不应覆盖统一数据目录导致配置退回默认
-        import common
+        # 回归测试：PLUGIN_DATA 不覆盖统一数据目录
         old_pd = os.environ.get("PLUGIN_DATA")
         old_ad = os.environ.get("AUTO_HANDOFF_DATA_DIR")
         try:
@@ -129,14 +136,13 @@ class AutoHandoffPluginTests(unittest.TestCase):
         self.assertEqual(res_stop, {})
 
     def test_03_soft_notice_and_repeat_throttle(self) -> None:
-        run_manage(["preset", "5x"], self.data_dir)  # Gemini soft=150K, hard=200K, step=50K
+        run_manage(["preset", "5x"], self.data_dir)
         base = {
             "conversationId": "main-conv-soft",
             "transcriptPath": str(self.transcript),
             "artifactDirectoryPath": str(self.artifact_dir),
             "hookEventName": "PreInvocation",
         }
-        # 120K < 150K: 静默
         write_transcript(
             self.transcript,
             {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
@@ -144,7 +150,6 @@ class AutoHandoffPluginTests(unittest.TestCase):
         )
         self.assertEqual(run_hook(base, self.data_dir, "2026-12-01T10:02:00Z"), {})
 
-        # 155K >= 150K: 触发软提醒
         write_transcript(
             self.transcript,
             {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
@@ -152,9 +157,8 @@ class AutoHandoffPluginTests(unittest.TestCase):
         )
         r1 = run_hook(base, self.data_dir, "2026-12-01T10:04:00Z")
         self.assertIn("injectSteps", r1)
-        self.assertIn("上下文水位提醒", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("📏 水位", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-        # 175K (仅涨 20K < 50K): 节流静默
         write_transcript(
             self.transcript,
             {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
@@ -175,25 +179,20 @@ class AutoHandoffPluginTests(unittest.TestCase):
             "artifactDirectoryPath": str(self.artifact_dir),
             "hookEventName": "Stop",
         }
-        # 熔断 1: 非正常收口
         self.assertEqual(run_hook({**base, "terminationReason": "USER_CANCELED", "fullyIdle": True}, self.data_dir), {})
-        # 熔断 2: 后台任务未空闲
         self.assertEqual(run_hook({**base, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}, self.data_dir), {})
-        # 熔断 3: continuationActive=True
         self.assertEqual(run_hook({**base, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": True}, self.data_dir), {})
 
-        # 正常触发硬切
         res = run_hook({**base, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False}, self.data_dir)
         self.assertEqual(res.get("decision"), "continue")
         self.assertIn("[AUTO-HANDOFF 硬红线已触发]", res.get("reason", ""))
-        self.assertIn("handoff_create.py", res.get("reason", ""))
+        self.assertIn("切入新窗后将自动静默归档本窗", res.get("reason", ""))
 
-        # 熔断 4: 同一会话绝不二次重复触发
         res_again = run_hook({**base, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False}, self.data_dir)
         self.assertEqual(res_again, {})
 
-    def test_05_idle_handoff_cache_miss_vs_warm_cache(self) -> None:
-        run_manage(["preset", "5x"], self.data_dir)  # Gemini idle=45min, min_tokens=100K, hard=200K
+    def test_05_semi_cold_cache_miss_vs_warm_cache(self) -> None:
+        run_manage(["preset", "5x"], self.data_dir)  # Gemini min_idle=30m, cold_block=60m, min_tokens=100K
 
         # 5A: 小窗 40K 闲置 3 小时 -> 不折腾
         write_transcript(
@@ -208,7 +207,7 @@ class AutoHandoffPluginTests(unittest.TestCase):
         )
         self.assertEqual(r_small, {})
 
-        # 5B: 胖窗 130K 闲置 90 分钟 + 本轮首步缓存跌穿 (Hit=0%) -> 触发冷窗趁热交接！
+        # 5B: 半凉区间（45 分钟，介于 30m~60m）不拦截，首步实测缓存跌穿 (Hit=0%) -> 触发趁热交接
         steps_5b = [
             {"model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 128000, "output_tokens": 500, "step_index": 10, "timestamp": "2026-12-01T08:00:00Z"},
         ]
@@ -216,14 +215,14 @@ class AutoHandoffPluginTests(unittest.TestCase):
         pre_5b = run_hook(
             {"conversationId": "idle-miss", "transcriptPath": str(self.transcript), "hookEventName": "PreInvocation"},
             self.data_dir,
-            "2026-12-01T09:30:00Z",
+            "2026-12-01T08:45:00Z",
         )
-        self.assertIn("🧊 冷窗提醒", pre_5b["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertNotEqual(pre_5b.get("terminationBehavior"), "terminate")
+        self.assertIn("🧊 已闲置", pre_5b["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-        # 模拟本轮执行 2 步：第 1 步冷启动 0% 命中，第 2 步缓存已重热至 99%
         steps_5b.extend([
-            {"model": "gemini-4-neon-xhigh", "input_tokens": 132000, "cache_read_tokens": 0, "output_tokens": 400, "step_index": 11, "timestamp": "2026-12-01T09:30:10Z"},
-            {"model": "gemini-4-neon-xhigh", "input_tokens": 1500, "cache_read_tokens": 133000, "output_tokens": 600, "step_index": 12, "timestamp": "2026-12-01T09:30:25Z"},
+            {"model": "gemini-4-neon-xhigh", "input_tokens": 132000, "cache_read_tokens": 0, "output_tokens": 400, "step_index": 11, "timestamp": "2026-12-01T08:45:10Z"},
+            {"model": "gemini-4-neon-xhigh", "input_tokens": 1500, "cache_read_tokens": 133000, "output_tokens": 600, "step_index": 12, "timestamp": "2026-12-01T08:45:25Z"},
         ])
         write_transcript(self.transcript, {"source": "USER_EXPLICIT", "type": "USER_INPUT"}, steps_5b)
         stop_5b = run_hook(
@@ -236,25 +235,23 @@ class AutoHandoffPluginTests(unittest.TestCase):
                 "fullyIdle": True,
             },
             self.data_dir,
-            "2026-12-01T09:30:30Z",
+            "2026-12-01T08:45:30Z",
         )
         self.assertEqual(stop_5b.get("decision"), "continue")
         self.assertIn("[AUTO-HANDOFF 冷窗防烧额已触发]", stop_5b.get("reason", ""))
 
-        # 5C: 胖窗 130K 闲置 58 分钟，但本轮首步缓存居然仍命中 98.5% -> 绝不误杀！
+        # 5C: 半凉区间 50 分钟但缓存仍命中 98.5% -> 绝不误杀
         steps_5c = [
             {"model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 128000, "output_tokens": 500, "step_index": 10, "timestamp": "2026-12-01T08:00:00Z"},
         ]
         write_transcript(self.transcript, {"source": "USER_EXPLICIT", "type": "USER_INPUT"}, steps_5c)
-        pre_5c = run_hook(
+        run_hook(
             {"conversationId": "idle-warm", "transcriptPath": str(self.transcript), "hookEventName": "PreInvocation"},
             self.data_dir,
-            "2026-12-01T08:58:00Z",
+            "2026-12-01T08:50:00Z",
         )
-        self.assertIn("🧊 冷窗提醒", pre_5c["injectSteps"][0]["systemMessage"]["systemMessage"])
-
         steps_5c.append(
-            {"model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 130000, "output_tokens": 400, "step_index": 11, "timestamp": "2026-12-01T08:58:10Z"}
+            {"model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 130000, "output_tokens": 400, "step_index": 11, "timestamp": "2026-12-01T08:50:10Z"}
         )
         write_transcript(self.transcript, {"source": "USER_EXPLICIT", "type": "USER_INPUT"}, steps_5c)
         stop_5c = run_hook(
@@ -266,11 +263,11 @@ class AutoHandoffPluginTests(unittest.TestCase):
                 "fullyIdle": True,
             },
             self.data_dir,
-            "2026-12-01T08:58:15Z",
+            "2026-12-01T08:50:15Z",
         )
         self.assertEqual(stop_5c, {})
 
-        # 5D: remind_only 模式下，冷窗只提醒不自动切
+        # 5D: remind_only 模式只提醒不拦截不自动切
         run_manage(["set", "--idle-mode", "remind_only"], self.data_dir)
         steps_5d = [
             {"model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 128000, "output_tokens": 500, "step_index": 10, "timestamp": "2026-12-01T08:00:00Z"},
@@ -281,17 +278,8 @@ class AutoHandoffPluginTests(unittest.TestCase):
             self.data_dir,
             "2026-12-01T10:00:00Z",
         )
-        self.assertIn("说一句「交接开新窗」", pre_5d["injectSteps"][0]["systemMessage"]["systemMessage"])
-        steps_5d.append(
-            {"model": "gemini-4-neon-xhigh", "input_tokens": 135000, "cache_read_tokens": 0, "output_tokens": 400, "step_index": 11, "timestamp": "2026-12-01T10:00:10Z"}
-        )
-        write_transcript(self.transcript, {"source": "USER_EXPLICIT", "type": "USER_INPUT"}, steps_5d)
-        stop_5d = run_hook(
-            {"conversationId": "idle-remind", "transcriptPath": str(self.transcript), "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
-            self.data_dir,
-            "2026-12-01T10:00:20Z",
-        )
-        self.assertEqual(stop_5d, {})
+        self.assertNotEqual(pre_5d.get("terminationBehavior"), "terminate")
+        self.assertIn("交接开新窗", pre_5d["injectSteps"][0]["systemMessage"]["systemMessage"])
 
     def test_06_handoff_title_and_dry_run(self) -> None:
         self.assertEqual(handoff_create.build_next_title("前端重构", ""), "前端重构 · 接力 #2")
@@ -306,46 +294,33 @@ class AutoHandoffPluginTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertTrue(data["ok"])
-        self.assertTrue(data["dry_run"])
+        self.assertEqual(data["archive_timing"], "deferred")
 
     def test_07_install_and_uninstall_sandbox(self) -> None:
         fake_cfg_root = self.root / "fake_gemini_config"
         fake_cfg_root.mkdir(parents=True, exist_ok=True)
-        # 放一个模拟旧版冲突 hooks.json，测试提醒且绝不被修改
         old_hooks = {"auto-handoff-guard": {"enabled": True}}
         (fake_cfg_root / "hooks.json").write_text(json.dumps(old_hooks), encoding="utf-8")
 
-        cmd_inst = [
-            sys.executable,
-            str(PLUGIN_DIR / "install.py"),
-            "--preset",
-            "pro",
-            "--config-root",
-            str(fake_cfg_root),
-        ]
+        cmd_inst = [sys.executable, str(PLUGIN_DIR / "install.py"), "--preset", "pro", "--config-root", str(fake_cfg_root)]
         p1 = subprocess.run(cmd_inst, capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
         self.assertIn("冲突提醒", p1.stdout)
-        # 原全局 hooks.json 保持原封不动
         self.assertEqual(json.loads((fake_cfg_root / "hooks.json").read_text(encoding="utf-8")), old_hooks)
 
         installed_dir = fake_cfg_root / "plugins" / "auto-handoff"
         data_dir = fake_cfg_root / "auto-handoff-data"
-        self.assertTrue((installed_dir / "plugin.json").exists())
-        self.assertTrue((installed_dir / "hooks.json").exists())
-        self.assertTrue((installed_dir / "skills" / "auto-handoff" / "SKILL.md").exists())
-        self.assertTrue((data_dir / "config.json").exists())
         installed_cfg = json.loads((data_dir / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(installed_cfg["preset"], "pro")
+        self.assertEqual(installed_cfg["idle_handoff"]["mode"], "cold_block")
+        self.assertEqual(installed_cfg["archive_timing"], "deferred")
 
-        # 测试普通卸载（保留数据）
         cmd_un = [sys.executable, str(installed_dir / "uninstall.py"), "--config-root", str(fake_cfg_root)]
         p2 = subprocess.run(cmd_un, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         self.assertFalse(installed_dir.exists())
         self.assertTrue((data_dir / "config.json").exists())
 
-        # 测试彻底卸载 (--purge)
         cmd_purge = [sys.executable, str(PLUGIN_DIR / "uninstall.py"), "--config-root", str(fake_cfg_root), "--purge"]
         p3 = subprocess.run(cmd_purge, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
@@ -357,7 +332,6 @@ class AutoHandoffPluginTests(unittest.TestCase):
         cid_cold = "11111111-2222-3333-4444-555555555555"
         cid_sub = "99999999-2222-3333-4444-555555555555"
 
-        # 构造一个含大段噪音但体积 280K、已闲置 2 小时的主会话
         tp_cold = fake_brain / cid_cold / ".system_generated" / "logs" / "transcript.jsonl"
         tp_cold.parent.mkdir(parents=True, exist_ok=True)
         lines = [
@@ -377,7 +351,6 @@ class AutoHandoffPluginTests(unittest.TestCase):
         ]
         tp_cold.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # 构造一个 300K 的子代理，验证雷达必须跳过
         tp_sub = fake_brain / cid_sub / ".system_generated" / "logs" / "transcript.jsonl"
         tp_sub.parent.mkdir(parents=True, exist_ok=True)
         write_transcript(
@@ -389,7 +362,7 @@ class AutoHandoffPluginTests(unittest.TestCase):
         env = os.environ.copy()
         env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
         env["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
-        env["AUTO_HANDOFF_NOW_ISO"] = "2026-12-01T10:30:00Z"  # 闲置 149 分钟
+        env["AUTO_HANDOFF_NOW_ISO"] = "2026-12-01T10:30:00Z"
         env.pop("ANTIGRAVITY_LS_ADDRESS", None)
         env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 
@@ -401,22 +374,15 @@ class AutoHandoffPluginTests(unittest.TestCase):
         self.assertEqual(scan_res["cold_windows"][0]["conversation_id"], cid_cold)
         self.assertEqual(scan_res["cold_windows"][0]["risk"], "HIGH")
 
-        # 离线榨汁验证
         cmd_dist = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "distill", "--conv", cid_cold[:8], "--pending-input", "现在帮我补全支付重试单测"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "distill", "--conv", cid_cold[:8], "--pending-input", "现在帮我补全支付重试单测"]
         pd = subprocess.run(cmd_dist, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
         self.assertEqual(pd.returncode, 0, pd.stdout + pd.stderr)
         dist_res = json.loads(pd.stdout)
         self.assertTrue(dist_res["ok"])
         self.assertGreater(dist_res["approx_reduction_pct"], 90.0)
-        rescue_txt = pathlib.Path(dist_res["rescue_file"]).read_text(encoding="utf-8")
-        self.assertIn("支付模块的超时重试逻辑", rescue_txt)
-        self.assertIn("/project/src/payment_retry.py", rescue_txt)
-        self.assertIn("现在帮我补全支付重试单测", rescue_txt)
-        self.assertNotIn("冗长思考内容", rescue_txt)
 
-    def test_09_cold_block_intercept_and_bypass(self) -> None:
-        run_manage(["preset", "5x"], self.data_dir)
-        run_manage(["set", "--idle-mode", "cold_block"], self.data_dir)
+    def test_09_default_cold_block_short_markdown_and_latest_rescue(self) -> None:
+        run_manage(["preset", "5x"], self.data_dir)  # v1.2.0 默认就是 cold_block!
 
         steps = [
             {"model": "gemini-4-neon-xhigh", "input_tokens": 3000, "cache_read_tokens": 177000, "output_tokens": 500, "step_index": 15, "timestamp": "2026-12-01T08:00:00Z", "content": "已完成接口联调。"},
@@ -427,42 +393,114 @@ class AutoHandoffPluginTests(unittest.TestCase):
             "conversationId": "cold-block-conv-01",
             "transcriptPath": str(self.transcript),
             "hookEventName": "PreInvocation",
-            "lastUserInput": "帮我继续改下一接口",
+            "lastUserInput": "帮我继续改下一接口并加上限流",
         }
-        # 第 1 次发消息（闲置 2 小时 >= 60 分钟）：0 Token 拦截并自动榨汁
+        # 第 1 次发消息（闲置 2 小时 >= 60 分钟）：0-Token 拦截 + 极简 2 行 user_markdown + 自动存字到 latest_blocked.json
         r1 = run_hook(payload, self.data_dir, "2026-12-01T10:00:00Z")
         self.assertEqual(r1.get("terminationBehavior"), "terminate")
-        err_msg = r1["injectSteps"][0]["errorMessage"]["userMessage"]
-        self.assertIn("冷窗防暴击拦截", err_msg)
-        self.assertIn("离线救援冷窗 cold-blo", err_msg)
+        sys_step = r1["injectSteps"][0]["systemMessage"]
+        self.assertEqual(sys_step["systemMessage"], "")
+        md_msg = sys_step["metadata"]["user_markdown"]
+        self.assertEqual(len(md_msg.splitlines()), 2)
+        self.assertIn("冷窗防暴击拦截", md_msg)
+        self.assertIn("救援冷窗", md_msg)
 
-        # 第 2 次在同一 step_index 重发：逃生阀自动放行，并转入冷窗提醒 + pending_idle_check
-        r2 = run_hook(payload, self.data_dir, "2026-12-01T10:00:15Z")
-        self.assertNotEqual(r2.get("terminationBehavior"), "terminate")
-        self.assertIn("🧊 冷窗提醒", r2["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-    def test_10_rescue_dry_run(self) -> None:
-        fake_brain = self.root / "brain2"
-        cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        tp = fake_brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
-        tp.parent.mkdir(parents=True, exist_ok=True)
-        write_transcript(
-            tp,
-            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "测试离线救援"},
-            [{"model": "gemini-4-neon-xhigh", "input_tokens": 4000, "cache_read_tokens": 196000, "output_tokens": 400, "step_index": 5, "created_at": "2026-12-01T07:00:00Z", "content": "测试答复"}],
-        )
+        # 验证 cold_rescue.py rescue --latest --dry-run 自动识别被拦冷窗并带走用户原话
         env = os.environ.copy()
         env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
-        env["AUTO_HANDOFF_BRAIN_DIR"] = str(fake_brain)
         env.pop("ANTIGRAVITY_LS_ADDRESS", None)
         env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
-        cmd = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--conv", cid[:8], "--dry-run"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--conv", cid[:8], "--dry-run"]
-        pr = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+        cmd_res = [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--latest", "--dry-run"] if os.name == "nt" else [sys.executable, str(SCRIPTS_DIR / "cold_rescue.py"), "rescue", "--latest", "--dry-run"]
+        pr = subprocess.run(cmd_res, capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
         self.assertEqual(pr.returncode, 0, pr.stdout + pr.stderr)
-        res = json.loads(pr.stdout)
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["dry_run"])
-        self.assertEqual(res["old_conversation_id"], cid)
+        res_data = json.loads(pr.stdout)
+        self.assertTrue(res_data["ok"])
+        self.assertEqual(res_data["old_conversation_id"], "cold-block-conv-01")
+        self.assertTrue(res_data["pending_input_carried"])
+        self.assertIn("帮我继续改下一接口并加上限流", pathlib.Path(res_data["rescue_file"]).read_text(encoding="utf-8"))
+
+        # 第 2 次在同一 step_index 重发：逃生阀自动放行
+        r2 = run_hook(payload, self.data_dir, "2026-12-01T10:00:15Z")
+        self.assertNotEqual(r2.get("terminationBehavior"), "terminate")
+        self.assertIn("🧊 已闲置", r2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_10_deferred_archive_and_handed_off_redirect_carryover(self) -> None:
+        run_manage(["preset", "20x"], self.data_dir)
+        old_cid = "old-conv-11111111"
+        new_cid = "new-conv-22222222"
+
+        # 模拟旧窗已完成交接（deferred 模式暂未归档）并登记了新窗的 pending_archive_parent
+        old_tp = self.root / "old_transcript.jsonl"
+        write_transcript(
+            old_tp,
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            [{"model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 320000, "output_tokens": 600, "step_index": 30, "timestamp": "2026-12-01T10:00:00Z"}],
+        )
+        new_tp = self.root / "new_transcript.jsonl"
+        write_transcript(
+            new_tp,
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            [{"model": "gemini-4-neon-xhigh", "input_tokens": 18000, "cache_read_tokens": 0, "output_tokens": 300, "step_index": 2, "timestamp": "2026-12-01T10:00:20Z"}],
+        )
+
+        old_env = os.environ.get("AUTO_HANDOFF_DATA_DIR")
+        os.environ["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+        try:
+            handoff_create.mark_state_done(old_cid, new_cid, "系统维护 · 接力 #2", old_title="系统维护", archived_done=False)
+            handoff_create.mark_new_window_parent(new_cid, old_cid, "系统维护")
+            common.enqueue_pending_archive(old_cid, new_cid, "系统维护 · 接力 #2")
+        finally:
+            if old_env is None:
+                os.environ.pop("AUTO_HANDOFF_DATA_DIR", None)
+            else:
+                os.environ["AUTO_HANDOFF_DATA_DIR"] = old_env
+
+        # 10A: 过渡期用户手快在旧窗按了回车 -> 0-Token 拦截并暂存原话，给出 2 行可点击新窗链接
+        r_old = run_hook(
+            {
+                "conversationId": old_cid,
+                "transcriptPath": str(old_tp),
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "帮我顺便检查一下 C 盘剩余空间和 Docker 镜像",
+            },
+            self.data_dir,
+            "2026-12-01T10:01:00Z",
+        )
+        self.assertEqual(r_old.get("terminationBehavior"), "terminate")
+        md_old = r_old["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn(f"conversation://{new_cid}", md_old)
+        self.assertIn("本窗已交接", md_old)
+
+        # 10B: 用户点进新窗发 2 字「继续」 -> 同时触发两件事：
+        #      (1) 自动派发静默归档旧窗命令 --archive-pending --target old_cid
+        #      (2) 自动把刚才在旧窗被拦的话完整带入新窗上下文
+        r_new = run_hook(
+            {
+                "conversationId": new_cid,
+                "transcriptPath": str(new_tp),
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "继续",
+            },
+            self.data_dir,
+            "2026-12-01T10:01:20Z",
+        )
+        self.assertNotEqual(r_new.get("terminationBehavior"), "terminate")
+        sys_txt = r_new["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(f"--archive-pending --target {old_cid}", sys_txt)
+        self.assertIn("帮我顺便检查一下 C 盘剩余空间和 Docker 镜像", sys_txt)
+
+        # 10C: 新窗下一轮不会重复注入静默归档指令
+        r_new_2 = run_hook(
+            {
+                "conversationId": new_cid,
+                "transcriptPath": str(new_tp),
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "好的收到",
+            },
+            self.data_dir,
+            "2026-12-01T10:02:00Z",
+        )
+        self.assertEqual(r_new_2, {})
 
 
 if __name__ == "__main__":

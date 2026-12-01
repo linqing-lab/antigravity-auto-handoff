@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动交接与建新窗执行器（scripts/handoff_create.py）
+Antigravity 自动交接与建新窗执行器（scripts/handoff_create.py）v1.2.0
 通过官方本地 ConversationService HTTP+JSON 接口：
 1. 读取当前旧窗口元数据（标题、所属项目、环境、分组、当前模型）；
 2. 将交接包备份至持久化 archives/ 目录；
-3. 创建继承同项目/同模型/递增接力标题的干净新窗口，并投喂结构化交接包；
-4. 按配置自动归档（archived=true）当前旧窗口并写入防重入锁定状态；
-5. 输出结构化 JSON 与可点击的新窗口 conversation:// 直达链接。
+3. 创建继承同项目/同模型/递增接力标题的干净新窗口，直塞完整交接包（1 步极速接棒）；
+4. 支持两种自动归档策略：
+   - deferred（默认，零打断打字）：先登记待归档队列与新窗父指针，等用户切入新窗首聊时自动静默归档旧窗；
+   - immediate（或 --archive-now）：当场立即归档旧窗；
+5. 支持 --archive-pending 静默清理待归档队列中的旧窗口。
 """
 
 from __future__ import annotations
@@ -27,11 +29,16 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import (  # noqa: E402
+    enqueue_pending_archive,
     find_transcript_path,
     get_archive_dir,
+    get_now_utc,
     load_config,
+    load_pending_archives,
     load_state,
+    parse_iso_timestamp,
     read_tail_planner_responses,
+    remove_pending_archive,
     save_state,
 )
 
@@ -78,7 +85,7 @@ def build_next_title(old_title: str, old_summary: str) -> str:
 
 
 def wrap_handoff_prompt(raw_payload: str, old_conv_id: str, old_title: str, archive_file: str) -> str:
-    """为投喂给新窗口的交接包加上标准接棒头尾指令，防止新窗口盲目重复执行已完成操作。"""
+    """为投喂给新窗口的交接包加上标准接棒头尾指令，保留直塞全文实现最快 1 步确认接棒。"""
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     link_part = f"[旧窗口回溯链接](conversation://{old_conv_id})" if old_conv_id else "手动交接"
     header = (
@@ -98,26 +105,128 @@ def wrap_handoff_prompt(raw_payload: str, old_conv_id: str, old_title: str, arch
     return header + body + footer
 
 
-def mark_state_done(old_conv_id: str, new_conv_id: str, new_title: str) -> None:
-    """更新防重入状态文件，锁定旧窗口不再重复触发交接。"""
+def archive_conversation(addr: str, csrf: str, cid: str, existing_tags: list | None = None) -> tuple[bool, str]:
+    """将指定会话归档并附加 auto-handed-off 标签（幂等安全）。"""
+    if not cid:
+        return False, "empty cid"
+    tags = list(existing_tags) if existing_tags is not None else []
+    if existing_tags is None:
+        try:
+            conv = call_rpc(addr, csrf, "GetConversation", {"conversationId": cid})
+            tags = list((conv.get("annotations") or {}).get("tags") or [])
+        except Exception:
+            tags = []
+    if "auto-handed-off" not in tags:
+        tags.append("auto-handed-off")
+    try:
+        call_rpc(
+            addr,
+            csrf,
+            "UpdateConversation",
+            {
+                "conversationId": cid,
+                "annotations": {
+                    "archived": True,
+                    "tags": tags,
+                },
+            },
+        )
+        st = load_state(cid)
+        st["archived_done"] = True
+        st["archived_at"] = datetime.datetime.now().isoformat()
+        save_state(cid, st)
+        remove_pending_archive(cid)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+def flush_pending_archives(
+    addr: str,
+    csrf: str,
+    target_cid: str = "",
+    skip_cid: str = "",
+    min_age_seconds: int = 0,
+) -> dict:
+    """清理待延迟归档队列：精准归档目标旧窗，并顺手清掉超时残留的历史旧窗。"""
+    queue = load_pending_archives()
+    now_utc = get_now_utc()
+    archived_ids: list[str] = []
+    errors: dict[str, str] = {}
+
+    candidates: list[str] = []
+    if target_cid and target_cid != skip_cid:
+        candidates.append(target_cid)
+
+    for cid, item in list(queue.items()):
+        if cid == skip_cid or cid in candidates:
+            continue
+        queued_ts = parse_iso_timestamp(str((item or {}).get("queued_at") or ""))
+        age_sec = (now_utc - queued_ts).total_seconds() if queued_ts else 999999
+        threshold = max(min_age_seconds, 300 if target_cid else 0)
+        if age_sec >= threshold:
+            candidates.append(cid)
+
+    for cid in candidates:
+        ok, err = archive_conversation(addr, csrf, cid)
+        if ok:
+            archived_ids.append(cid)
+        else:
+            errors[cid] = err
+
+    return {
+        "ok": True,
+        "archived_count": len(archived_ids),
+        "archived_ids": archived_ids,
+        "errors": errors,
+        "remaining_count": len(load_pending_archives()),
+    }
+
+
+def mark_state_done(
+    old_conv_id: str,
+    new_conv_id: str,
+    new_title: str,
+    old_title: str = "",
+    archived_done: bool = False,
+) -> None:
+    """更新防重入状态文件，锁定旧窗口不再重复触发交接，并记录新窗指向。"""
     if not old_conv_id:
         return
     state = load_state(old_conv_id)
     state["handoff_triggered"] = True
     state["handoff_done"] = True
+    state["archived_done"] = archived_done
     state["new_conversation_id"] = new_conv_id
     state["new_title"] = new_title
+    if old_title:
+        state["old_title"] = old_title
     state["handed_off_at"] = datetime.datetime.now().isoformat()
     state.pop("pending_idle_check", None)
     save_state(old_conv_id, state)
 
 
+def mark_new_window_parent(new_conv_id: str, old_conv_id: str, old_title: str) -> None:
+    """在新窗口状态中写入待静默归档的旧窗 ID，等用户切进新窗首聊时自动归档旧窗。"""
+    if not (new_conv_id and old_conv_id):
+        return
+    st = load_state(new_conv_id)
+    st["pending_archive_parent"] = old_conv_id
+    if old_title:
+        st["parent_title"] = old_title
+    st["handoff_created_at"] = get_now_utc().isoformat()
+    save_state(new_conv_id, st)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Antigravity 自动创建接力新窗口并归档旧窗口")
-    parser.add_argument("--payload", required=True, help="交接包 Markdown 文件路径")
+    parser = argparse.ArgumentParser(description="Antigravity 自动创建接力新窗口并安全归档旧窗口")
+    parser.add_argument("--payload", default="", help="交接包 Markdown 文件路径")
     parser.add_argument("--title", default="", help="可选：自定义新窗口标题")
     parser.add_argument("--model", default="", help="可选：指定新窗口模型 ID 或档位别名")
     parser.add_argument("--no-archive", action="store_true", help="本次不归档旧窗口")
+    parser.add_argument("--archive-now", action="store_true", help="立即归档旧窗口（覆盖 deferred 延迟策略）")
+    parser.add_argument("--archive-pending", action="store_true", help="仅静默归档待归档队列中的旧窗口")
+    parser.add_argument("--target", default="", help="配合 --archive-pending 指定优先归档的旧窗 ID")
     parser.add_argument("--dry-run", action="store_true", help="仅演练参数组装，不实际建窗或归档")
     args = parser.parse_args()
 
@@ -125,6 +234,18 @@ def main() -> int:
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
     old_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     env_pid = os.environ.get("ANTIGRAVITY_PROJECT_ID", "")
+
+    if args.archive_pending:
+        if not addr or not csrf:
+            print(json.dumps({"ok": False, "error": "缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN"}, ensure_ascii=False))
+            return 1
+        res = flush_pending_archives(addr, csrf, target_cid=args.target.strip(), skip_cid=old_cid)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.payload:
+        print(json.dumps({"ok": False, "error": "缺少必填参数 --payload"}, ensure_ascii=False))
+        return 1
 
     payload_path = pathlib.Path(args.payload)
     if not payload_path.exists():
@@ -145,8 +266,11 @@ def main() -> int:
         return 1
 
     cfg = load_config()
+    want_archive = bool(cfg.get("archive_old_conversation", True) and not args.no_archive and old_cid)
+    archive_timing = "immediate" if args.archive_now else str(cfg.get("archive_timing") or "deferred").lower()
+    if archive_timing not in ("deferred", "immediate"):
+        archive_timing = "deferred"
 
-    # 1. 读取旧窗口信息
     old_conv: dict = {}
     if old_cid and addr and csrf:
         try:
@@ -166,7 +290,6 @@ def main() -> int:
     env_id = str(old_meta.get("environmentId") or "").strip()
     model_id = args.model.strip() or detect_latest_model(old_cid) or "pro"
 
-    # 2. 持久化归档一份交接包到本地 archives/
     archive_file_str = ""
     if cfg.get("keep_handoff_archives", True) and not args.dry_run:
         arch_dir = get_archive_dir()
@@ -178,7 +301,6 @@ def main() -> int:
 
     full_prompt = wrap_handoff_prompt(raw_payload, old_cid, old_title, archive_file_str)
 
-    # 3. 组装 CreateConversation 请求体
     create_body: dict = {
         "title": new_title,
         "model": model_id,
@@ -201,6 +323,7 @@ def main() -> int:
                     "model_selected": model_id,
                     "project_id": project_id,
                     "will_archive_old": bool(cfg.get("archive_old_conversation", True) and not args.no_archive),
+                    "archive_timing": archive_timing,
                     "prompt_chars": len(full_prompt),
                 },
                 ensure_ascii=False,
@@ -209,7 +332,6 @@ def main() -> int:
         )
         return 0
 
-    # 4. 调用 CreateConversation（若精确模型 ID 不被服务端接受，平滑回退到 "pro"）
     used_model = model_id
     try:
         created = call_rpc(addr, csrf, "CreateConversation", create_body)
@@ -229,7 +351,6 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": "CreateConversation 未返回有效 id", "raw": created}, ensure_ascii=False))
         return 1
 
-    # 同步分组（如果旧窗口在自定义分组中）
     group_id = str(old_ann.get("conversationGroupId") or "").strip()
     if group_id:
         try:
@@ -245,33 +366,22 @@ def main() -> int:
         except Exception:
             pass
 
-    # 5. 按配置自动归档旧窗口
     archived_old = False
     archive_error = ""
-    should_archive = bool(cfg.get("archive_old_conversation", True) and not args.no_archive and old_cid)
-    if should_archive:
-        old_tags = list(old_ann.get("tags") or [])
-        if "auto-handed-off" not in old_tags:
-            old_tags.append("auto-handed-off")
-        try:
-            call_rpc(
-                addr,
-                csrf,
-                "UpdateConversation",
-                {
-                    "conversationId": old_cid,
-                    "annotations": {
-                        "archived": True,
-                        "tags": old_tags,
-                    },
-                },
-            )
-            archived_old = True
-        except Exception as e:
-            archive_error = str(e)
+    pending_archive_queued = False
+    if want_archive:
+        if archive_timing == "immediate":
+            archived_old, archive_error = archive_conversation(addr, csrf, old_cid, list(old_ann.get("tags") or []))
+        else:
+            enqueue_pending_archive(old_cid, new_cid, new_title)
+            mark_new_window_parent(new_cid, old_cid, old_title)
+            pending_archive_queued = True
+            try:
+                flush_pending_archives(addr, csrf, skip_cid=old_cid, min_age_seconds=180)
+            except Exception:
+                pass
 
-    # 6. 写入防重入完成标记
-    mark_state_done(old_cid, new_cid, new_title)
+    mark_state_done(old_cid, new_cid, new_title, old_title=old_title, archived_done=archived_old)
 
     out = {
         "ok": True,
@@ -279,7 +389,9 @@ def main() -> int:
         "new_conversation_id": new_cid,
         "new_title": new_title,
         "used_model": used_model,
+        "archive_mode": archive_timing if want_archive else "disabled",
         "archived_old": archived_old,
+        "pending_archive_queued": pending_archive_queued,
         "archive_error": archive_error,
         "archive_file": archive_file_str,
         "markdown_link": f"[👉 点击进入新接力窗口：{new_title}](conversation://{new_cid})",

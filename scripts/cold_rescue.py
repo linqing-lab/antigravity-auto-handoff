@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Auto-Handoff 冷窗雷达与纯本地 0 Token 离线榨汁救援引擎（scripts/cold_rescue.py）
+Auto-Handoff 冷窗雷达与纯本地 0 Token 离线榨汁救援引擎（scripts/cold_rescue.py）v1.2.0
 
 核心能力：
 1. scan（冷窗雷达，0 Token）：
@@ -10,9 +10,10 @@ Auto-Handoff 冷窗雷达与纯本地 0 Token 离线榨汁救援引擎（scripts
    直接从旧窗 transcript.jsonl 剥离 90%+ 工具输出/思考链噪音，纯本地无损提取
    「用户核心诉求时间线 + 改动文件清单 + 最近 4 轮完整进展 + 待处理新请求」，
    将 250K~400K 胖冷窗压减为 ~8K~15K 精华文档并落盘至 rescues/；
-3. rescue（一键离线搬家）：
+3. rescue（一键离线搬家，支持 --latest 免输 ID 自动带走被拦原话）：
    先 0 Token 榨汁，再调用官方本地 ConversationService 继承原项目/分组/模型创建干净新窗口，
-   直接跳过原冷窗 0% 命中的全价冷启动暴击（单次最高可省 90%~95% 冷启动额度），并自动归档旧冷窗。
+   直塞精华与用户刚打好的原话立即开干，并自动归档旧冷窗（单次最高可省 90%~95% 冷启动额度）；
+4. latest（查看最近一次冷窗拦截记录，0 Token）。
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     classify_model_family,
+    clear_latest_blocked,
     find_transcript_path,
     format_idle_duration,
     format_k,
@@ -42,12 +44,15 @@ from common import (  # noqa: E402
     get_rescue_dir,
     is_transcript_subagent,
     load_config,
+    load_latest_blocked,
+    load_pending_archives,
     load_state,
     parse_iso_timestamp,
     read_tail_planner_responses,
+    remove_pending_archive,
     save_state,
 )
-from handoff_create import build_next_title, call_rpc  # noqa: E402
+from handoff_create import archive_conversation, build_next_title, call_rpc  # noqa: E402
 
 
 def list_active_conversations_via_rpc() -> dict[str, dict[str, Any]]:
@@ -88,6 +93,7 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
     min_tok_map = idle_cfg.get("min_tokens") or {}
     now_utc = get_now_utc()
     current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    pending_archives = load_pending_archives()
 
     rpc_map = list_active_conversations_via_rpc()
     use_rpc_filter = bool(rpc_map)
@@ -106,7 +112,7 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
 
     findings: list[dict[str, Any]] = []
     for cid, tp in candidates.items():
-        if cid == current_cid:
+        if cid == current_cid or cid in pending_archives:
             continue
         state = load_state(cid)
         if state.get("handoff_done"):
@@ -174,7 +180,6 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
             }
         )
 
-    # 按风险高优先、体积大优先排序
     risk_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     findings.sort(key=lambda x: (risk_rank.get(x["risk"], 9), -x["context_tokens"], -x["idle_minutes"]))
     findings = findings[:limit]
@@ -229,8 +234,8 @@ def distill_conversation(
         raise FileNotFoundError(f"未找到会话 {conv_id} 对应的 transcript.jsonl")
     tp = pathlib.Path(tp_str)
 
-    user_turns: list[tuple[int, str, str]] = []  # (step, ts, text)
-    assistant_replies: list[tuple[int, str, str]] = []  # (step, ts, content)
+    user_turns: list[tuple[int, str, str]] = []
+    assistant_replies: list[tuple[int, str, str]] = []
     touched_files: list[str] = []
     touched_seen: set[str] = set()
     latest_ctx = 0
@@ -253,7 +258,6 @@ def distill_conversation(
             ts = str(obj.get("created_at") or obj.get("timestamp") or "")
 
             if typ == "USER_INPUT" and src != "SYSTEM":
-                # 兼容 content / text / user_input 等字段
                 raw_u = obj.get("content") or obj.get("text") or obj.get("user_input") or ""
                 if isinstance(raw_u, list):
                     raw_u = "\n".join(str(x.get("text") if isinstance(x, dict) else x) for x in raw_u)
@@ -270,7 +274,6 @@ def distill_conversation(
                     latest_model = str(obj.get("model") or latest_model)
                     latest_ts = ts or latest_ts
 
-                # 提取本步修改/写入过的核心文件路径（只抓高价值写操作，过滤海量读操作）
                 for tc in obj.get("tool_calls") or []:
                     tname = str(tc.get("name") or "")
                     targs = tc.get("args") or {}
@@ -280,12 +283,10 @@ def distill_conversation(
                             touched_seen.add(fp)
                             touched_files.append(fp)
 
-                # 只记录真正面向用户的最终回复内容（跳过仅调用工具的中间思考步骤）
                 content = str(obj.get("content") or "").strip()
                 if content:
                     assistant_replies.append((step, ts, content))
 
-    # 构造结构化脱水精华
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     _, model_label = classify_model_family(latest_model)
     lines: list[str] = [
@@ -300,7 +301,6 @@ def distill_conversation(
     ]
 
     if user_turns:
-        # 保留第 1 条定调需求 + 中间精简摘要 + 最近 6 条完整需求
         if len(user_turns) <= 10:
             selected_u = user_turns
         else:
@@ -332,12 +332,13 @@ def distill_conversation(
     else:
         lines.append("- （无助手可见回复记录）")
 
-    if pending_input.strip():
+    clean_pending = _clean_user_text(pending_input)
+    if clean_pending:
         lines.extend(
             [
                 "",
                 "## 4. 用户刚发出的最新待办请求（请接棒后直接响应此请求！）",
-                pending_input.strip(),
+                clean_pending,
             ]
         )
 
@@ -364,6 +365,7 @@ def distill_conversation(
         "approx_reduction_pct": round(saving_pct, 1),
         "user_turns_count": len(user_turns),
         "touched_files_count": len(touched_files),
+        "pending_input_included": bool(clean_pending),
         "markdown_preview": md_text[:500],
     }
 
@@ -382,14 +384,24 @@ def resolve_conv_id(prefix_or_id: str) -> str:
 
 
 def rescue_cold_window(
-    conv_id_input: str,
+    conv_id_input: str = "",
     model_override: str = "",
     custom_title: str = "",
     pending_input: str = "",
     no_archive: bool = False,
     dry_run: bool = False,
+    use_latest: bool = False,
 ) -> dict[str, Any]:
-    """一键离线榨汁 + 自动建同项目干净新窗 + 自动归档旧冷窗（跳过全价冷启动暴击）。"""
+    """一键离线榨汁 + 自动建同项目干净新窗（直塞全文带走原话）+ 自动归档旧冷窗。"""
+    latest_rec: dict[str, Any] = {}
+    if use_latest or conv_id_input.strip().lower() == "latest" or not conv_id_input.strip():
+        latest_rec = load_latest_blocked()
+        if not latest_rec or not latest_rec.get("conv_id"):
+            raise ValueError("当前没有待救援的冷窗拦截记录（你可以先说「扫一下我的冷窗」查看全部高危冷窗）")
+        conv_id_input = str(latest_rec["conv_id"])
+        if not pending_input.strip():
+            pending_input = str(latest_rec.get("pending_input") or "")
+
     conv_id = resolve_conv_id(conv_id_input)
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
@@ -410,6 +422,7 @@ def rescue_cold_window(
 
     distilled = distill_conversation(
         conv_id=conv_id,
+        transcript_path=str(latest_rec.get("transcript_path") or ""),
         title=old_title or old_summary[:32],
         pending_input=pending_input,
     )
@@ -441,6 +454,7 @@ def rescue_cold_window(
             "project_id": project_id,
             "model_selected": model_id,
             "rescue_file": rescue_file,
+            "pending_input_carried": bool(pending_input.strip()),
             "orig_context_tokens": distilled["orig_context_tokens"],
             "approx_distilled_tokens": distilled["approx_distilled_tokens"],
             "approx_reduction_pct": distilled["approx_reduction_pct"],
@@ -486,23 +500,15 @@ def rescue_cold_window(
 
     archived_old = False
     if cfg.get("archive_old_conversation", True) and not no_archive:
-        old_tags = list(old_ann.get("tags") or [])
-        if "auto-handed-off" not in old_tags:
-            old_tags.append("auto-handed-off")
-        try:
-            call_rpc(
-                addr,
-                csrf,
-                "UpdateConversation",
-                {"conversationId": conv_id, "annotations": {"archived": True, "tags": old_tags}},
-            )
-            archived_old = True
-        except Exception:
-            pass
+        archived_old, _ = archive_conversation(addr, csrf, conv_id, list(old_ann.get("tags") or []))
+
+    remove_pending_archive(conv_id)
+    clear_latest_blocked(conv_id)
 
     st = load_state(conv_id)
     st["handoff_triggered"] = True
     st["handoff_done"] = True
+    st["archived_done"] = archived_old
     st["rescued_offline"] = True
     st["new_conversation_id"] = new_cid
     st["new_title"] = new_title
@@ -516,6 +522,7 @@ def rescue_cold_window(
         "new_title": new_title,
         "used_model": used_model,
         "archived_old": archived_old,
+        "pending_input_carried": bool(pending_input.strip()),
         "rescue_file": rescue_file,
         "orig_context_tokens": distilled["orig_context_tokens"],
         "approx_distilled_tokens": distilled["approx_distilled_tokens"],
@@ -532,15 +539,19 @@ def main() -> int:
     p_scan.add_argument("--limit", type=int, default=20)
     p_scan.add_argument("--all", action="store_true", help="列出全部 >=40K 的未归档窗口（含未超闲置线的热窗）")
 
+    sub.add_parser("latest", help="查看最近一次被拦截的冷窗与暂存的用户原话")
+
     p_distill = sub.add_parser("distill", help="仅做纯本地 0 Token 榨汁，生成精华 Markdown")
-    p_distill.add_argument("--conv", required=True, help="旧窗完整 ID 或 8 位前缀")
+    p_distill.add_argument("--conv", default="", help="旧窗完整 ID 或 8 位前缀")
+    p_distill.add_argument("--latest", action="store_true", help="直接读取最近一次被拦冷窗")
     p_distill.add_argument("--pending-input", default="", help="可选：附带用户新请求")
 
     p_rescue = sub.add_parser("rescue", help="一键离线榨汁并自动创建同项目干净新窗、归档旧冷窗")
-    p_rescue.add_argument("--conv", required=True, help="旧窗完整 ID 或 8 位前缀")
+    p_rescue.add_argument("--conv", default="", help="旧窗完整 ID 或 8 位前缀（可省略并改用 --latest）")
+    p_rescue.add_argument("--latest", action="store_true", help="自动救援最近一次被拦冷窗并带走用户刚发的话")
     p_rescue.add_argument("--model", default="", help="可选：指定新窗口模型")
     p_rescue.add_argument("--title", default="", help="可选：自定义新窗口标题")
-    p_rescue.add_argument("--pending-input", default="", help="可选：用户刚发出的新请求")
+    p_rescue.add_argument("--pending-input", default="", help="可选：用户刚发出的新请求（默认自动沿用被拦原话）")
     p_rescue.add_argument("--no-archive", action="store_true", help="本次不归档旧冷窗")
     p_rescue.add_argument("--dry-run", action="store_true", help="仅演练不实际建窗")
 
@@ -548,9 +559,23 @@ def main() -> int:
     try:
         if args.cmd == "scan":
             res = scan_cold_windows(limit=args.limit, include_all_idle=args.all)
+        elif args.cmd == "latest":
+            rec = load_latest_blocked()
+            res = {"ok": True, "has_latest": bool(rec), "latest": rec}
         elif args.cmd == "distill":
-            cid = resolve_conv_id(args.conv)
-            res = distill_conversation(conv_id=cid, pending_input=args.pending_input)
+            pending = args.pending_input
+            conv_key = args.conv
+            tp_hint = ""
+            if args.latest or not conv_key:
+                rec = load_latest_blocked()
+                if not rec or not rec.get("conv_id"):
+                    raise ValueError("当前没有最近被拦冷窗记录")
+                conv_key = str(rec["conv_id"])
+                tp_hint = str(rec.get("transcript_path") or "")
+                if not pending:
+                    pending = str(rec.get("pending_input") or "")
+            cid = resolve_conv_id(conv_key)
+            res = distill_conversation(conv_id=cid, transcript_path=tp_hint, pending_input=pending)
         elif args.cmd == "rescue":
             res = rescue_cold_window(
                 conv_id_input=args.conv,
@@ -559,6 +584,7 @@ def main() -> int:
                 pending_input=args.pending_input,
                 no_archive=args.no_archive,
                 dry_run=args.dry_run,
+                use_latest=args.latest,
             )
         else:
             return 1

@@ -49,6 +49,7 @@ def cmd_preset(name: str) -> int:
     # 保留用户之前的总开关和归档偏好
     new_cfg["enabled"] = old_cfg.get("enabled", True)
     new_cfg["archive_old_conversation"] = old_cfg.get("archive_old_conversation", True)
+    new_cfg["archive_timing"] = old_cfg.get("archive_timing", "deferred")
     new_cfg["mode"] = old_cfg.get("mode", "hybrid")
     path = save_config(new_cfg)
     print(
@@ -80,6 +81,9 @@ def cmd_set(args: argparse.Namespace) -> int:
     if args.archive_old is not None:
         cfg["archive_old_conversation"] = args.archive_old == "true"
         changed.append(f"archive_old_conversation={cfg['archive_old_conversation']}")
+    if args.archive_timing:
+        cfg["archive_timing"] = args.archive_timing
+        changed.append(f"archive_timing={args.archive_timing}")
     if args.gemini_soft:
         cfg["thresholds"]["gemini"]["soft"] = int(args.gemini_soft)
         cfg["preset"] = "custom"
@@ -143,6 +147,7 @@ def main() -> int:
     p_set.add_argument("--enabled", choices=["true", "false"])
     p_set.add_argument("--mode", choices=["hybrid", "remind", "auto"])
     p_set.add_argument("--archive-old", choices=["true", "false"])
+    p_set.add_argument("--archive-timing", choices=["deferred", "immediate"])
     p_set.add_argument("--gemini-soft", type=int)
     p_set.add_argument("--gemini-hard", type=int)
     p_set.add_argument("--claude-soft", type=int)

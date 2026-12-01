@@ -154,8 +154,8 @@ def main() -> int:
     )
 
     print("============================================================")
-    print("  Antigravity Auto-Handoff 插件一键安装程序 (v1.1.0)")
-    print("  自动长窗监测 · 冷窗防烧额 · 0-Token 离线榨汁 · 无损交接开新窗")
+    print("  Antigravity Auto-Handoff 插件一键安装程序 (v1.2.0)")
+    print("  自动长窗监测 · 冷窗 0-Token 拦截 · 延迟安全归档 · 无损交接开新窗")
     print("============================================================")
     print(f"Python 解释器 : {python_exe}")
     print(f"插件安装目录  : {dst_root}")
