@@ -25,11 +25,36 @@ sys.path.insert(0, str(SRC_ROOT / "scripts"))
 from common import PRESETS, build_config_from_preset  # noqa: E402
 
 
-def build_hook_command(python_exe: str) -> str:
-    """生成绑定本机真实 Python 解释器的跨平台钩子执行命令。"""
+def detect_safe_python_exe(executable: str | None = None) -> str:
+    """
+    获取适合写入 hooks.json 的安全 Python 解释器路径：
+    - Windows 下若 resolve() 会穿透到受 ACL 保护的 Program Files\\WindowsApps（Microsoft Store 版 Python），
+      则保留原始可执行入口路径，避免子进程报拒绝访问；
+    - Unix 下保留 os.path.abspath 以兼容 Homebrew / pyenv / venv 软链接。
+    """
+    raw_exe = os.path.abspath(executable or sys.executable)
     if os.name == "nt":
-        return f'"{python_exe}" -X utf8 "./scripts/hook_guard.py"'
-    return f'"{python_exe}" "./scripts/hook_guard.py"'
+        try:
+            resolved = str(pathlib.Path(raw_exe).resolve())
+            low = resolved.lower()
+            if "windowsapps" in low and "program files" in low:
+                return raw_exe
+            return resolved
+        except Exception:
+            return raw_exe
+    return raw_exe
+
+
+def build_hook_command(python_exe: str) -> str:
+    """
+    生成绑定本机真实 Python 解释器的跨平台钩子执行命令。
+    注意：Windows 的 `cmd /c` 遇到“开头和结尾同时带双引号且内部还有引号”的整行命令时，
+    会强制剥掉首尾双引号导致带空格路径（如 C:\\Program Files\\Python312\\python.exe）直接断裂报错。
+    相对路径 ./scripts/hook_guard.py 恒不含空格，不加尾引号即可 100% 免疫 cmd /c 剥引号陷阱。
+    """
+    if os.name == "nt":
+        return f'"{python_exe}" -X utf8 ./scripts/hook_guard.py'
+    return f'"{python_exe}" ./scripts/hook_guard.py'
 
 
 def copy_plugin_files(src_root: pathlib.Path, dst_root: pathlib.Path) -> None:
@@ -109,21 +134,36 @@ def check_global_hook_conflict(config_root: pathlib.Path) -> bool:
 
 
 def run_self_check(dst_root: pathlib.Path, data_dir: pathlib.Path, python_exe: str) -> None:
-    """对已安装的钩子脚本执行一次空载荷自检，确保可零报错秒响应。"""
+    """按 Antigravity 真实 shell 调用方式（Windows cmd /c、Unix sh -c）对 hooks.json 命令做端到端自检。"""
     env = os.environ.copy()
     env["PLUGIN_ROOT"] = str(dst_root)
     env["AUTO_HANDOFF_DATA_DIR"] = str(data_dir)
-    cmd = [python_exe, "-X", "utf8", str(dst_root / "scripts" / "hook_guard.py")] if os.name == "nt" else [python_exe, str(dst_root / "scripts" / "hook_guard.py")]
-    proc = subprocess.run(
-        cmd,
-        input="{}",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        cwd=str(dst_root),
-        env=env,
-        timeout=10,
-    )
+    hook_cmd = build_hook_command(python_exe)
+    if os.name == "nt":
+        # 严格还原 Win32 CreateProcess("cmd.exe /c " + command) 行为，真机验证含空格路径也能稳过
+        proc = subprocess.run(
+            "cmd.exe /c " + hook_cmd,
+            input="{}",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(dst_root),
+            env=env,
+            timeout=10,
+        )
+    else:
+        proc = subprocess.run(
+            ["/bin/sh", "-c", hook_cmd],
+            input="{}",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(dst_root),
+            env=env,
+            timeout=10,
+        )
     if proc.returncode != 0 or proc.stdout.strip() != "{}":
         raise RuntimeError(f"钩子自检失败 (rc={proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}")
 
@@ -140,7 +180,7 @@ def main() -> int:
         print(f"[错误] 需要 Python 3.9 及以上版本，当前版本为 {sys.version.split()[0]}")
         return 1
 
-    python_exe = str(pathlib.Path(sys.executable).resolve())
+    python_exe = detect_safe_python_exe()
     config_root = (
         pathlib.Path(args.config_root).expanduser().resolve()
         if args.config_root
@@ -154,9 +194,9 @@ def main() -> int:
     )
 
     try:
-        plugin_ver = json.loads((SRC_ROOT / "plugin.json").read_text(encoding="utf-8")).get("version", "1.2.2")
+        plugin_ver = json.loads((SRC_ROOT / "plugin.json").read_text(encoding="utf-8")).get("version", "1.2.3")
     except Exception:
-        plugin_ver = "1.2.2"
+        plugin_ver = "1.2.3"
 
     print("============================================================")
     print(f"  Antigravity Auto-Handoff 插件一键安装程序 (v{plugin_ver})")

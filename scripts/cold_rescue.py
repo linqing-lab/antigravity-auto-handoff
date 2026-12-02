@@ -58,7 +58,7 @@ from common import (  # noqa: E402
 from handoff_create import archive_conversation, build_next_title, call_rpc  # noqa: E402
 
 
-def list_active_conversations_via_rpc() -> dict[str, dict[str, Any]]:
+def list_active_conversations_via_rpc(timeout: float = 5.0) -> dict[str, dict[str, Any]]:
     """若处于 Antigravity Agent 终端环境，拉取未归档主会话元数据（标题/项目/分组）。"""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
@@ -71,7 +71,7 @@ def list_active_conversations_via_rpc() -> dict[str, dict[str, Any]]:
         if page_token:
             body["pageToken"] = page_token
         try:
-            resp = call_rpc(addr, csrf, "ListConversations", body)
+            resp = call_rpc(addr, csrf, "ListConversations", body, timeout=timeout)
         except Exception:
             break
         for conv in resp.get("conversations") or []:
@@ -84,7 +84,7 @@ def list_active_conversations_via_rpc() -> dict[str, dict[str, Any]]:
     return result
 
 
-def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[str, Any]:
+def scan_cold_windows(limit: int = 20, include_all_idle: bool = False, rpc_timeout: float = 5.0) -> dict[str, Any]:
     """
     0 Token 扫描本机所有未归档且达到冷窗风险门槛的长对话窗口。
     优先结合 ConversationService 过滤已归档窗口并补全人类可读标题；离线环境自动降级纯本地扫描。
@@ -98,7 +98,7 @@ def scan_cold_windows(limit: int = 20, include_all_idle: bool = False) -> dict[s
     current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     pending_archives = load_pending_archives()
 
-    rpc_map = list_active_conversations_via_rpc()
+    rpc_map = list_active_conversations_via_rpc(timeout=rpc_timeout)
     use_rpc_filter = bool(rpc_map)
 
     candidates: dict[str, pathlib.Path] = {}

@@ -33,6 +33,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     PLUGIN_ROOT,
+    call_local_rpc,
     classify_model_family,
     clear_latest_blocked,
     find_transcript_path,
@@ -105,18 +106,7 @@ def detect_is_subagent(conv_id: str, state: dict, transcript_path: str = "") -> 
     if not (addr and csrf and conv_id):
         return False
     try:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/GetConversation",
-            data=json.dumps({"conversationId": conv_id}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": csrf,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = call_local_rpc(addr, csrf, "GetConversation", {"conversationId": conv_id}, timeout=1.5)
         meta = data.get("metadata") or {}
         parent_id = meta.get("parentConversationId") or ""
         root_id = meta.get("rootConversationId") or ""
@@ -142,7 +132,7 @@ def maybe_build_tag_sync_instruction(conv_id: str, idle_cfg: dict, now_utc) -> s
     try:
         import cold_rescue  # noqa: E402
 
-        scan = cold_rescue.scan_cold_windows(limit=20, include_all_idle=False)
+        scan = cold_rescue.scan_cold_windows(limit=20, include_all_idle=False, rpc_timeout=1.5)
         high_ids = [
             str(w["conversation_id"])
             for w in (scan.get("cold_windows") or [])

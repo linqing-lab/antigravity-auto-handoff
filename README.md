@@ -1,4 +1,4 @@
-# Auto-Handoff · Antigravity 自动长窗交接与 🧊 冷窗 0-Token 防烧额插件 (v1.2.2)
+# Auto-Handoff · Antigravity 自动长窗交接与 🧊 冷窗 0-Token 防烧额插件 (v1.2.3)
 
 **中文文档** | [English](./README_EN.md)
 
@@ -16,7 +16,7 @@
 1. **长窗口滚雪球 + 阶梯加价 + 降智失忆**：对话越聊越长（超过 160K～200K+ tokens）后，不仅每轮上下文体积滚雪球、超过 200K 还会触发高阶梯计费，模型注意力也会明显下降。
 2. **冷窗口缓存过期（Prompt Cache Miss）暴击**：连续对话时，云端提示词缓存命中率通常高达 **98%～99%**；但一旦停下来超过 15～60 分钟（Claude 约 5 分钟），服务端缓存过期，你回来哪怕只发两个字「继续」，模型也要把整段 200K～380K 历史按**全价未缓存**重新吃一遍！
 
-**Auto-Handoff v1.2.2 提供「无损承接上次回复 + 零打断安全归档 + 扣费前 0-Token 冷窗拦截」三重护航：**
+**Auto-Handoff v1.2.3 提供「无损承接上次回复 + 零打断安全归档 + 扣费前 0-Token 冷窗拦截」三重护航：**
 
 - **📏 长窗水位实时可见**：上下文跨过软警戒线后，AI 回复末尾附带紧凑 1 行水位条。
 - **📎 新窗自动带出旧窗最后一条完整回复（v1.2.2 新）**：旧窗刚答完一个长问题就触发硬切线交接时，脚本纯本地精准抓取旧窗交接前的最后一条实质 AI 回复原文（自动跳过交接跳转提示）直塞新窗，新窗首条接棒回复会自动完整呈现关键结论与待拍板选项，**再也不用担心还没看清就被切窗或归档！**
@@ -64,7 +64,7 @@
 
 **环境要求**：本机已安装 **Python 3.9+**（无需安装任何 pip 第三方库）。
 
-> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.2.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
+> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.3.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
 
 ### Windows 用户
 1. 解压压缩包到任意文件夹；

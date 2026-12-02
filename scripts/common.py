@@ -15,7 +15,30 @@ import datetime
 import json
 import os
 import pathlib
+import time
+import urllib.request
+import uuid
 from typing import Any
+
+# 本地 ConversationService RPC 专用 opener：显式禁用系统代理与 HTTP_PROXY，避免代理软件劫持 127.0.0.1 导致 502/超时
+_LOCAL_RPC_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call_local_rpc(addr: str, csrf: str, method: str, body: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    """直连本机 Antigravity ConversationService（强制绕过系统代理）。"""
+    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    with _LOCAL_RPC_OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 PLUGIN_ROOT = pathlib.Path(
     os.environ.get("PLUGIN_ROOT") or pathlib.Path(__file__).resolve().parent.parent
@@ -204,10 +227,29 @@ def read_latest_user_input_step(transcript_path: str) -> int:
 
 
 def _write_json_atomic(path: pathlib.Path, obj: Any) -> None:
+    """多进程/多窗口并发安全的原子 JSON 写入（PID+随机后缀防撞锁 + Windows 短退避重试）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    content = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        last_err: Exception | None = None
+        for delay in (0.0, 0.02, 0.06, 0.12):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                tmp.replace(path)
+                return
+            except (PermissionError, OSError) as e:
+                last_err = e
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def load_pending_archives() -> dict[str, dict[str, Any]]:
@@ -335,10 +377,7 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> pathlib.Path:
     """原子保存配置文件。"""
     cfg_path = get_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(cfg_path)
+    _write_json_atomic(cfg_path, cfg)
     return cfg_path
 
 
@@ -372,12 +411,8 @@ def save_state(conv_id: str, state: dict[str, Any]) -> None:
     if not conv_id:
         return
     try:
-        sd = get_state_dir()
-        sd.mkdir(parents=True, exist_ok=True)
-        p = sd / f"{conv_id}.json"
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        p = get_state_dir() / f"{conv_id}.json"
+        _write_json_atomic(p, state)
     except Exception as e:
         log_line(f"save_state error: {e}")
 

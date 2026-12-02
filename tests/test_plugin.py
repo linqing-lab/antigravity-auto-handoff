@@ -616,6 +616,109 @@ class AutoHandoffPluginTests(unittest.TestCase):
             else:
                 os.environ["AUTO_HANDOFF_BRAIN_DIR"] = old_brain
 
+    def test_12_windows_cross_machine_hardening(self):
+        """回归验证 v1.2.3 跨机加固：cmd /c 空格路径引号、RPC 绕过代理、多窗口并发原子写、默认回退链与 CRLF。"""
+        import http.server
+        import importlib.util
+        import threading
+
+        # 动态加载 install.py
+        spec = importlib.util.spec_from_file_location("install_mod", str(PLUGIN_DIR / "install.py"))
+        install_mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(install_mod)
+
+        # 12A: build_hook_command 不含尾部双引号，Windows 下即使 Python 路径含空格也能被 cmd /c 正确执行
+        if os.name == "nt":
+            space_dir = pathlib.Path(self.tmp.name) / "Program Files Mock" / "Python 312"
+            space_dir.mkdir(parents=True, exist_ok=True)
+            fake_py = space_dir / "python.bat"
+            fake_py.write_text(f'@"{sys.executable}" %*\r\n', encoding="ascii")
+            cmd = install_mod.build_hook_command(str(fake_py))
+            self.assertFalse(cmd.endswith('"'), f"Windows hook command must not end with quote: {cmd}")
+            env = os.environ.copy()
+            env["PLUGIN_ROOT"] = str(PLUGIN_DIR)
+            env["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+            proc = subprocess.run(
+                "cmd.exe /c " + cmd,
+                input="{}",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                cwd=str(PLUGIN_DIR),
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"cmd /c failed on space path: {proc.stderr}")
+            self.assertEqual(proc.stdout.strip(), "{}")
+
+        # 12B: call_local_rpc 强制绕过系统/环境变量代理直连本机
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        old_http_proxy = os.environ.get("HTTP_PROXY")
+        old_all_proxy = os.environ.get("ALL_PROXY")
+        try:
+            os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+            os.environ["ALL_PROXY"] = "http://127.0.0.1:1"
+            res = common.call_local_rpc(f"127.0.0.1:{port}", "csrf-test", "GetConversation", {"conversationId": "abc"}, timeout=3.0)
+            self.assertTrue(res.get("ok"))
+            self.assertIn("GetConversation", res.get("path", ""))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if old_http_proxy is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = old_http_proxy
+            if old_all_proxy is None:
+                os.environ.pop("ALL_PROXY", None)
+            else:
+                os.environ["ALL_PROXY"] = old_all_proxy
+
+        # 12C: 多线程并发调用 _write_json_atomic 不出现 WinError 32 且文件内容始终合法 JSON
+        target_json = self.data_dir / "concurrent_meta.json"
+        errs = []
+
+        def _worker(wid: int):
+            for n in range(10):
+                try:
+                    common._write_json_atomic(target_json, {"worker": wid, "seq": n})
+                except Exception as exc:
+                    errs.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [], msg=f"concurrent atomic write errors: {errs}")
+        loaded = json.loads(target_json.read_text(encoding="utf-8"))
+        self.assertIn("worker", loaded)
+
+        # 12D: 默认 hooks.json 含跨平台回退链；一键安装.bat 含 CRLF 行尾
+        default_hooks = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
+        pre_cmd = default_hooks["auto-handoff-guard"]["PreInvocation"][0]["command"]
+        self.assertIn("python3", pre_cmd)
+        self.assertIn("py -3", pre_cmd)
+        bat_bytes = (PLUGIN_DIR / "一键安装.bat").read_bytes()
+        self.assertIn(b"\r\n", bat_bytes, "一键安装.bat 必须使用 Windows CRLF 行尾")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

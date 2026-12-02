@@ -30,6 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import (  # noqa: E402
+    call_local_rpc,
     enqueue_pending_archive,
     find_transcript_path,
     get_archive_dir,
@@ -47,20 +48,9 @@ from common import (  # noqa: E402
 )
 
 
-def call_rpc(addr: str, csrf: str, method: str, body: dict) -> dict:
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def call_rpc(addr: str, csrf: str, method: str, body: dict, timeout: float = 20.0) -> dict:
+    """调用本地 ConversationService（强制绕过系统代理，防 127.0.0.1 被代理劫持）。"""
+    return call_local_rpc(addr, csrf, method, body, timeout=timeout)
 
 
 def detect_latest_model(conv_id: str) -> str:
