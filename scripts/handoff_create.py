@@ -31,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     call_local_rpc,
+    clear_latest_blocked,
     enqueue_pending_archive,
     find_transcript_path,
     get_archive_dir,
@@ -159,6 +160,7 @@ def archive_conversation(addr: str, csrf: str, cid: str, existing_tags: list | N
         st["archived_at"] = datetime.datetime.now().isoformat()
         save_state(cid, st)
         remove_pending_archive(cid)
+        clear_latest_blocked(cid)
         return True, ""
     except Exception as e:
         return False, str(e)
@@ -231,6 +233,7 @@ def mark_state_done(
     state["handed_off_at"] = datetime.datetime.now().isoformat()
     state.pop("pending_idle_check", None)
     save_state(old_conv_id, state)
+    clear_latest_blocked(old_conv_id)
 
 
 def mark_new_window_parent(new_conv_id: str, old_conv_id: str, old_title: str) -> None:

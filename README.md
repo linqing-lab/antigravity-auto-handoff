@@ -1,4 +1,4 @@
-# Auto-Handoff · Antigravity 自动长窗交接与 🧊 冷窗 0-Token 防烧额插件 (v1.2.3)
+# Auto-Handoff · Antigravity 自动长窗交接与 🧊 冷窗 0-Token 防烧额插件 (v1.2.4)
 
 **中文文档** | [English](./README_EN.md)
 
@@ -16,7 +16,7 @@
 1. **长窗口滚雪球 + 阶梯加价 + 降智失忆**：对话越聊越长（超过 160K～200K+ tokens）后，不仅每轮上下文体积滚雪球、超过 200K 还会触发高阶梯计费，模型注意力也会明显下降。
 2. **冷窗口缓存过期（Prompt Cache Miss）暴击**：连续对话时，云端提示词缓存命中率通常高达 **98%～99%**；但一旦停下来超过 15～60 分钟（Claude 约 5 分钟），服务端缓存过期，你回来哪怕只发两个字「继续」，模型也要把整段 200K～380K 历史按**全价未缓存**重新吃一遍！
 
-**Auto-Handoff v1.2.3 提供「无损承接上次回复 + 零打断安全归档 + 扣费前 0-Token 冷窗拦截」三重护航：**
+**Auto-Handoff v1.2.4 提供「无损承接上次回复 + 零打断安全归档 + 扣费前 0-Token 冷窗拦截」三重护航：**
 
 - **📏 长窗水位实时可见**：上下文跨过软警戒线后，AI 回复末尾附带紧凑 1 行水位条。
 - **📎 新窗自动带出旧窗最后一条完整回复（v1.2.2 新）**：旧窗刚答完一个长问题就触发硬切线交接时，脚本纯本地精准抓取旧窗交接前的最后一条实质 AI 回复原文（自动跳过交接跳转提示）直塞新窗，新窗首条接棒回复会自动完整呈现关键结论与待拍板选项，**再也不用担心还没看清就被切窗或归档！**
@@ -28,7 +28,7 @@
 - **📡 0-Token 冷窗雷达 & 一键离线榨汁搬家**：
   - 任意窗口发 **「扫一下我的冷窗」**，0 额度一览全本机高危胖冷窗；
   - 刚被拦截后在新窗发 **「救援冷窗」**（或指定 **「离线救援冷窗 <8位ID>」**），纯本地 0 Token 剥离 95% 工具/思考链噪音直建新窗并归档旧窗，**单次跳过冷启动立省 90%～95% 额度！**
-- **🛡️ 安全防呆设计**：纯本地 0ms 识别跳过子代理 / Swarm Worker；4 重防死循环熔断；后台任务运行中绝不强切；绝不在后台唤醒死窗口白烧钱。
+- **🛡️ 安全防呆设计**：纯本地 0ms 识别跳过子代理 / Swarm Worker；4 重防死循环熔断；后台任务运行中绝不强切；**v1.2.4 新增防客户端重启/后台任务同秒双触发击穿冷窗 0-Token 逃生阀**，拦截系统自动唤醒时不把陈年旧话误存为待续原话，且交接/归档后自动清理拦截缓存。
 
 ---
 
@@ -64,7 +64,7 @@
 
 **环境要求**：本机已安装 **Python 3.9+**（无需安装任何 pip 第三方库）。
 
-> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.3.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
+> **📥 获取安装包**：前往本仓库 [Releases 最新版本页面](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest) 直接下载 **`auto-handoff-plugin-v1.2.4.zip`**，或直接 `git clone https://github.com/linqing-lab/antigravity-auto-handoff.git`。
 
 ### Windows 用户
 1. 解压压缩包到任意文件夹；

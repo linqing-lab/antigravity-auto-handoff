@@ -1,4 +1,4 @@
-# Auto-Handoff · Context Handoff, Last-Reply Carryover, 🧊 Cold-Title Tagging & 0-Token Blocking for Google Antigravity (v1.2.3)
+# Auto-Handoff · Context Handoff, Last-Reply Carryover, 🧊 Cold-Title Tagging & 0-Token Blocking for Google Antigravity (v1.2.4)
 
 [中文文档](./README.md) | **English**
 
@@ -16,7 +16,7 @@ Long-running agent sessions suffer from two hidden quota drains and quality kill
 1. **Context Bloat, `>200K` Tiered Pricing & Attention Drift**: Once a thread passes 160K–200K+ tokens, every turn drags a massive prompt history while attention degrades.
 2. **Cold-Window Prompt Cache Misses**: During active chat, server-side prompt cache hit rates stay at **98%–99%**. Leave a bloated 250K–380K thread idle for 25–60+ minutes (or ~5 minutes on Claude), and sending even a single word like `"continue"` triggers a **full uncached input charge** across the entire history.
 
-**Auto-Handoff v1.2.3 delivers last-reply carryover + zero-interruption handoffs + pre-billing cold-start protection:**
+**Auto-Handoff v1.2.4 delivers last-reply carryover + zero-interruption handoffs + pre-billing cold-start protection:**
 
 - **📏 Compact Live Notices**: One-line watermark (`📏`) / idle (`🧊`) footers without clutter.
 - **📎 Verbatim Last-Reply Carryover (New in v1.2.2)**: Whenever a handoff triggers right after a long reply, `handoff_create.py` automatically extracts the last substantive AI reply from the old thread's local transcript (skipping handoff notices) and embeds it into the fresh thread's opening brief — so you never miss details even after switching windows or archiving the old thread.
@@ -26,7 +26,7 @@ Long-running agent sessions suffer from two hidden quota drains and quality kill
   2. **`after_warmup`**: Answers first to warm cache back to ~99%, then hands off only if actual `hit_rate < 30%`.
   3. **`remind_only`**: Footer notice only.
 - **📡 0-Token Cold-Window Radar & Offline Rescue**: Scan all idle bloated threads at 0 token cost (`"Scan my cold windows"`) or rescue the latest blocked / any target thread (`cold_rescue.py rescue --latest`), saving **90%–95%** over a full cold-start hit.
-- **🛡️ Safety Fuses**: Pure local 0ms subagent & Swarm Worker skip, 4-layer anti-loop fuses, never wakes dead threads in the background, and fails open.
+- **🛡️ Safety Fuses**: Pure local 0ms subagent & Swarm Worker skip, 4-layer anti-loop fuses, never wakes dead threads in the background, and fails open. **New in v1.2.4**: 5-second bypass cooldown + system-wakeup detection prevents server-restart / cron auto-wakeups from punching through the 0-token cold shield or saving stale prompts into `latest_blocked.json`, and clears stale block records on handoff/archive.
 
 ---
 
@@ -62,7 +62,7 @@ Telemetry across 934 real idle gaps shows Gemini cache miss rates jump from `3%`
 
 **Requirement**: **Python 3.9+** (no `pip install` needed).
 
-> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.3.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
+> **📥 Download**: Grab **`auto-handoff-plugin-v1.2.4.zip`** from the [Latest Release page](https://github.com/linqing-lab/antigravity-auto-handoff/releases/latest), or clone:
 > ```bash
 > git clone https://github.com/linqing-lab/antigravity-auto-handoff.git
 > ```

@@ -719,6 +719,137 @@ class AutoHandoffPluginTests(unittest.TestCase):
         bat_bytes = (PLUGIN_DIR / "一键安装.bat").read_bytes()
         self.assertIn(b"\r\n", bat_bytes, "一键安装.bat 必须使用 Windows CRLF 行尾")
 
+    def test_13_cold_block_restart_system_wakeup_guard(self) -> None:
+        """回归验证 v1.2.4：客户端重启/后台系统唤醒同秒双触发绝不击穿冷窗 0-Token 拦截，不误存陈年旧话，交接后自动清残留。"""
+        run_manage(["preset", "20x"], self.data_dir)
+        cid = "sys-wakeup-cold-conv"
+        tp = self.root / "sys_wakeup_transcript.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "step_index": 7,
+                    "content": "<USER_REQUEST>跑吧</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 160,
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 2434,
+                    "cache_read_tokens": 251934,
+                    "output_tokens": 1632,
+                    "timestamp": "2026-12-02T02:29:41Z",
+                    "content": "今日扫盘已完成并落盘。",
+                },
+                ensure_ascii=False,
+            ),
+        ]
+        tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        sys_payload = {
+            "conversationId": cid,
+            "transcriptPath": str(tp),
+            "hookEventName": "PreInvocation",
+            # Antigravity 在系统唤醒时仍会携带 1 小时前的历史最后一句用户输入
+            "lastUserInput": "跑吧",
+        }
+
+        # 13A: 客户端重启 11:30:52（闲置 61.2m）第 1 次与同秒第 2 次系统唤醒均必须被 0-Token 拦截
+        r1 = run_hook(sys_payload, self.data_dir, "2026-12-02T03:30:52Z")
+        self.assertEqual(r1.get("terminationBehavior"), "terminate")
+        msg1 = r1["injectSteps"][0]["errorMessage"]["userMessage"]
+        self.assertEqual(len(msg1.splitlines()), 2)
+        self.assertIn("系统/后台唤醒", msg1)
+
+        rescues_after_r1 = list((self.data_dir / "rescues").glob("rescue_*.md"))
+        self.assertEqual(len(rescues_after_r1), 1)
+        blk = json.loads((self.data_dir / "latest_blocked.json").read_text(encoding="utf-8"))
+        self.assertEqual(blk["trigger_source"], "system_wakeup")
+        self.assertEqual(blk["pending_input"], "", "系统唤醒绝不可将陈年旧话误存为 pending_input")
+
+        r2_same_sec = run_hook(sys_payload, self.data_dir, "2026-12-02T03:30:52Z")
+        self.assertEqual(r2_same_sec.get("terminationBehavior"), "terminate")
+        self.assertEqual(
+            len(list((self.data_dir / "rescues").glob("rescue_*.md"))),
+            1,
+            "重复拦截不应重复生成多余的脱水文件",
+        )
+
+        # 13B: 即使过了 60 秒，只要没有新 USER_INPUT（仍是系统后台唤醒），依然持续拦截
+        r3_sys_later = run_hook(sys_payload, self.data_dir, "2026-12-02T03:31:52Z")
+        self.assertEqual(r3_sys_later.get("terminationBehavior"), "terminate")
+
+        # 13C: 用户亲手发了新消息（新增 step_index=162 > 160）且距首次拦截 >= 5 秒 -> 逃生阀放行并清理残留
+        lines.append(
+            json.dumps(
+                {
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "step_index": 162,
+                    "content": "<USER_REQUEST>帮我手动继续执行</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            )
+        )
+        tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r4_user = run_hook(
+            {
+                "conversationId": cid,
+                "transcriptPath": str(tp),
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "帮我手动继续执行",
+            },
+            self.data_dir,
+            "2026-12-02T03:32:05Z",
+        )
+        self.assertNotEqual(r4_user.get("terminationBehavior"), "terminate")
+        self.assertIn("🧊 已闲置", r4_user["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse((self.data_dir / "latest_blocked.json").exists())
+
+        # 13D: 用户主动发话被拦后，若 < 5 秒内出现 SDK 异常同秒重试仍拦住；>= 5 秒后用户重发正常放行
+        cid_u = "user-cooldown-conv"
+        tp_u = self.root / "user_cooldown_transcript.jsonl"
+        u_lines = [
+            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 20, "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 180000, "output_tokens": 300, "timestamp": "2026-12-02T01:00:00Z"}, ensure_ascii=False),
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 21, "content": "帮我查日志"}, ensure_ascii=False),
+        ]
+        tp_u.write_text("\n".join(u_lines) + "\n", encoding="utf-8")
+        u_payload = {
+            "conversationId": cid_u,
+            "transcriptPath": str(tp_u),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "帮我查日志",
+        }
+        ru1 = run_hook(u_payload, self.data_dir, "2026-12-02T03:00:00Z")
+        self.assertEqual(ru1.get("terminationBehavior"), "terminate")
+        blk_u = json.loads((self.data_dir / "latest_blocked.json").read_text(encoding="utf-8"))
+        self.assertEqual(blk_u["trigger_source"], "user_input")
+        self.assertEqual(blk_u["pending_input"], "帮我查日志")
+
+        ru2_fast = run_hook(u_payload, self.data_dir, "2026-12-02T03:00:01Z")
+        self.assertEqual(ru2_fast.get("terminationBehavior"), "terminate", "1秒内重试不得击穿冷却保护")
+
+        ru3_ok = run_hook(u_payload, self.data_dir, "2026-12-02T03:00:08Z")
+        self.assertNotEqual(ru3_ok.get("terminationBehavior"), "terminate")
+
+        # 13E: mark_state_done 交接完毕自动清理该窗遗留的 latest_blocked.json
+        old_env = os.environ.get("AUTO_HANDOFF_DATA_DIR")
+        os.environ["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+        try:
+            common.save_latest_blocked({"kind": "cold_block", "conv_id": cid_u, "pending_input": "旧残留"})
+            self.assertTrue((self.data_dir / "latest_blocked.json").exists())
+            handoff_create.mark_state_done(cid_u, "new-cid-999", "新标题", last_user_step=21)
+            self.assertFalse((self.data_dir / "latest_blocked.json").exists())
+        finally:
+            if old_env is None:
+                os.environ.pop("AUTO_HANDOFF_DATA_DIR", None)
+            else:
+                os.environ["AUTO_HANDOFF_DATA_DIR"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

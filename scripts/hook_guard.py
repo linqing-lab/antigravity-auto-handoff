@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动长窗监测 + 冷窗 0-Token 拦截 + 延迟安全归档 + 🧊 侧边栏打标守护钩子（PreInvocation + Stop）v1.2.1
+Antigravity 自动长窗监测 + 冷窗 0-Token 拦截 + 延迟安全归档 + 🧊 侧边栏打标守护钩子（PreInvocation + Stop）v1.2.4
 
 功能特性：
 1. PreInvocation（零打断护航 + 官方标准 0-Token 扣费前拦截）：
@@ -66,6 +66,9 @@ SHORT_RESUME_PHRASES = {
     "resume",
     "continue",
 }
+
+# 逃生阀最小冷却秒数：防止客户端重启或 SDK 同秒连续重试击穿 0-Token 拦截
+BYPASS_COOLDOWN_SECONDS = 5.0
 
 
 def format_python_cmd() -> str:
@@ -294,29 +297,40 @@ def handle_hook(payload: dict) -> dict:
 
             new_cid = str(state.get("new_conversation_id") or "")
             new_title = str(state.get("new_title") or "接力新窗口")
-            if new_cid and int(state.get("handed_off_bypass_step") or -1) != step_idx:
-                state["handed_off_bypass_step"] = step_idx
-                save_state(conv_id, state)
-                if last_user_input:
-                    save_latest_blocked(
-                        {
-                            "kind": "already_handed_off",
-                            "conv_id": conv_id,
-                            "target_new_cid": new_cid,
-                            "target_new_title": new_title,
-                            "pending_input": last_user_input,
-                            "blocked_at": now_utc.isoformat(),
-                        }
-                    )
-                log_line(f"PreInvocation HANDED_OFF_REDIRECT old={conv_id[:8]} new={new_cid[:8]}")
-                msg = (
-                    f"🔒 本窗已交接至「{new_title}」（0 Token 拦截，刚发的话已暂存）。\n"
-                    f"👉 请切到新窗发「继续」自动带入刚才的话；如确需强行留原窗，再发一次放行。"
+            if new_cid:
+                prev_ho_step = int(state.get("handed_off_bypass_step") or -1)
+                prev_ho_ts = parse_iso_timestamp(str(state.get("handed_off_blocked_at") or ""))
+                ho_cooldown_ok = (
+                    prev_ho_ts is None
+                    or (now_utc - prev_ho_ts).total_seconds() >= BYPASS_COOLDOWN_SECONDS
                 )
-                return make_block_response(msg)
-            if new_cid and int(state.get("handed_off_bypass_step") or -1) == step_idx:
+                if prev_ho_step != step_idx or not ho_cooldown_ok:
+                    if prev_ho_step != step_idx:
+                        state["handed_off_bypass_step"] = step_idx
+                        state["handed_off_blocked_at"] = now_utc.isoformat()
+                        save_state(conv_id, state)
+                        if last_user_input:
+                            save_latest_blocked(
+                                {
+                                    "kind": "already_handed_off",
+                                    "conv_id": conv_id,
+                                    "target_new_cid": new_cid,
+                                    "target_new_title": new_title,
+                                    "pending_input": last_user_input,
+                                    "blocked_at": now_utc.isoformat(),
+                                }
+                            )
+                        log_line(f"PreInvocation HANDED_OFF_REDIRECT old={conv_id[:8]} new={new_cid[:8]}")
+                    else:
+                        log_line(f"PreInvocation HANDED_OFF_REDIRECT_COOLDOWN old={conv_id[:8]} new={new_cid[:8]}")
+                    msg = (
+                        f"🔒 本窗已交接至「{new_title}」（0 Token 拦截，刚发的话已暂存）。\n"
+                        f"👉 请切到新窗发「继续」自动带入刚才的话；如确需强行留原窗，再发一次放行。"
+                    )
+                    return make_block_response(msg)
                 state["handed_off_bypassed"] = True
                 save_state(conv_id, state)
+                clear_latest_blocked(conv_id)
             return {}
 
         # 若本窗正在执行 Stop 触发的交接写包/建窗流程，不再弹出冷窗拦截或多余水位条
@@ -364,75 +378,119 @@ def handle_hook(payload: dict) -> dict:
             idle_minutes = max(0.0, (now_utc - latest_ts).total_seconds() / 60.0)
 
         # 1.3) 默认冷窗扣费前 0-Token 拦截（cold_block）：秒拦 + 存字脱水 + 极简 2 行提醒
+        # v1.2.4 防击穿加固：
+        #   - 若最后一条真实 USER_INPUT 步号 <= 最新 PLANNER_RESPONSE 步号，说明本次由系统重启/Cron/后台任务唤醒，
+        #     绝不把陈年旧话当成刚发的话存入 latest_blocked.json，也绝不允许系统自动重试击穿逃生阀；
+        #   - 即便由用户触发，距首次拦截不足 BYPASS_COOLDOWN_SECONDS 秒的同秒连发也绝不放行。
         if (
             idle_enabled
             and idle_mode == "cold_block"
             and idle_minutes >= cold_block_minutes
             and ctx_tokens >= idle_min_tokens
-            and int(state.get("cold_block_bypass_step") or -1) != step_idx
         ):
-            idle_text = format_idle_duration(idle_minutes)
-            has_rpc = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+            latest_user_step = read_latest_user_input_step(transcript_path)
+            is_system_wakeup = latest_user_step > 0 and latest_user_step <= step_idx
+            prev_bypass_step = int(state.get("cold_block_bypass_step") or -1)
+            prev_blocked_ts = parse_iso_timestamp(str(state.get("cold_block_blocked_at") or ""))
+            cooldown_elapsed = (
+                prev_blocked_ts is None
+                or (now_utc - prev_blocked_ts).total_seconds() >= BYPASS_COOLDOWN_SECONDS
+            )
+            allow_cold_bypass = (
+                prev_bypass_step == step_idx
+                and cooldown_elapsed
+                and not is_system_wakeup
+            )
 
-            if has_rpc:
-                try:
-                    import cold_rescue  # noqa: E402
-
-                    res = cold_rescue.rescue_cold_window(
-                        conv_id_input=conv_id,
-                        pending_input=last_user_input,
-                        no_archive=False,
-                    )
-                    new_cid = str(res.get("new_conversation_id") or "")
-                    new_title = str(res.get("new_title") or "离线救援新窗")
-                    log_line(f"PreInvocation COLD_BLOCK_AUTO_MIGRATE old={conv_id[:8]} new={new_cid[:8]}")
-                    msg = (
-                        f"🧊 冷窗已 0-Token 拦截并自动带字迁入新窗「{new_title}」（原窗约 {format_k(ctx_tokens)}，已闲置{idle_text}，旧窗已归档）。\n"
-                        f"👉 请在侧边栏直接点进新窗查看回复。"
-                    )
-                    return make_block_response(msg)
-                except Exception as e:
-                    log_line(f"cold_block auto_migrate fallback to distill: {e}")
-
-            rescue_file = ""
-            dist_tokens = 0
-            try:
-                import cold_rescue  # noqa: E402
-
-                dist = cold_rescue.distill_conversation(
-                    conv_id=conv_id or "cold",
-                    transcript_path=transcript_path,
-                    pending_input=last_user_input,
+            if allow_cold_bypass:
+                clear_latest_blocked(conv_id)
+                log_line(
+                    f"PreInvocation COLD_BLOCK_BYPASS conv={conv_id[:8]} step={step_idx} user_step={latest_user_step}"
                 )
-                rescue_file = str(dist.get("rescue_file") or "")
-                dist_tokens = int(dist.get("approx_distilled_tokens") or 0)
-            except Exception as e:
-                log_line(f"cold_block distill skipped: {e}")
+            else:
+                idle_text = format_idle_duration(idle_minutes)
+                effective_pending_input = "" if is_system_wakeup else last_user_input
+                is_repeat_block = prev_bypass_step == step_idx
+                has_rpc = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
 
-            state["cold_block_bypass_step"] = step_idx
-            state["last_rescue_file"] = rescue_file
-            save_state(conv_id, state)
-            save_latest_blocked(
-                {
-                    "kind": "cold_block",
-                    "conv_id": conv_id,
-                    "transcript_path": transcript_path,
-                    "rescue_file": rescue_file,
-                    "approx_distilled_tokens": dist_tokens,
-                    "orig_context_tokens": ctx_tokens,
-                    "idle_minutes": round(idle_minutes, 1),
-                    "pending_input": last_user_input,
-                    "blocked_at": now_utc.isoformat(),
-                }
-            )
-            log_line(
-                f"PreInvocation COLD_BLOCK conv={conv_id[:8]} ctx={ctx_tokens} idle_min={idle_minutes:.1f} rescue={rescue_file}"
-            )
-            msg = (
-                f"🧊 冷窗拦截（0 Token）：本窗已闲置{idle_text}（约 {format_k(ctx_tokens)}），已存好上下文与你刚发的话。\n"
-                f"👉 新窗发「救援冷窗」直接带字续聊并自动归档本窗；想强行留原窗，再发一次自动放行。"
-            )
-            return make_block_response(msg)
+                if has_rpc and not is_repeat_block:
+                    try:
+                        import cold_rescue  # noqa: E402
+
+                        res = cold_rescue.rescue_cold_window(
+                            conv_id_input=conv_id,
+                            pending_input=effective_pending_input,
+                            no_archive=False,
+                        )
+                        new_cid = str(res.get("new_conversation_id") or "")
+                        new_title = str(res.get("new_title") or "离线救援新窗")
+                        log_line(f"PreInvocation COLD_BLOCK_AUTO_MIGRATE old={conv_id[:8]} new={new_cid[:8]}")
+                        msg = (
+                            f"🧊 冷窗已 0-Token 拦截并自动带字迁入新窗「{new_title}」（原窗约 {format_k(ctx_tokens)}，已闲置{idle_text}，旧窗已归档）。\n"
+                            f"👉 请在侧边栏直接点进新窗查看回复。"
+                        )
+                        return make_block_response(msg)
+                    except Exception as e:
+                        log_line(f"cold_block auto_migrate fallback to distill: {e}")
+
+                # 首次拦截才落盘脱水与刷新时间戳；同秒/系统重复挡回直接复用上次脱水结果，不重置冷却计时
+                if not is_repeat_block:
+                    rescue_file = ""
+                    dist_tokens = 0
+                    try:
+                        import cold_rescue  # noqa: E402
+
+                        dist = cold_rescue.distill_conversation(
+                            conv_id=conv_id or "cold",
+                            transcript_path=transcript_path,
+                            pending_input=effective_pending_input,
+                        )
+                        rescue_file = str(dist.get("rescue_file") or "")
+                        dist_tokens = int(dist.get("approx_distilled_tokens") or 0)
+                    except Exception as e:
+                        log_line(f"cold_block distill skipped: {e}")
+
+                    state["cold_block_bypass_step"] = step_idx
+                    state["cold_block_blocked_at"] = now_utc.isoformat()
+                    state["cold_block_user_step"] = latest_user_step
+                    state["cold_block_is_system"] = is_system_wakeup
+                    state["last_rescue_file"] = rescue_file
+                    save_state(conv_id, state)
+                    save_latest_blocked(
+                        {
+                            "kind": "cold_block",
+                            "trigger_source": "system_wakeup" if is_system_wakeup else "user_input",
+                            "conv_id": conv_id,
+                            "transcript_path": transcript_path,
+                            "rescue_file": rescue_file,
+                            "approx_distilled_tokens": dist_tokens,
+                            "orig_context_tokens": ctx_tokens,
+                            "idle_minutes": round(idle_minutes, 1),
+                            "pending_input": effective_pending_input,
+                            "blocked_at": now_utc.isoformat(),
+                        }
+                    )
+                    log_line(
+                        f"PreInvocation COLD_BLOCK conv={conv_id[:8]} src={'sys' if is_system_wakeup else 'user'} "
+                        f"ctx={ctx_tokens} idle_min={idle_minutes:.1f} rescue={rescue_file}"
+                    )
+                else:
+                    log_line(
+                        f"PreInvocation COLD_BLOCK_REPEAT conv={conv_id[:8]} src={'sys' if is_system_wakeup else 'user'} "
+                        f"ctx={ctx_tokens} idle_min={idle_minutes:.1f} cooldown_ok={cooldown_elapsed}"
+                    )
+
+                if is_system_wakeup:
+                    msg = (
+                        f"🧊 冷窗拦截（0 Token）：系统/后台唤醒触发了闲置{idle_text}的大窗（约 {format_k(ctx_tokens)}），已拦住防自动空烧额度。\n"
+                        f"👉 新窗发「救援冷窗」无损接续并自动归档本窗；如确需留原窗执行，请手动发一句话放行。"
+                    )
+                else:
+                    msg = (
+                        f"🧊 冷窗拦截（0 Token）：本窗已闲置{idle_text}（约 {format_k(ctx_tokens)}），已存好上下文与你刚发的话。\n"
+                        f"👉 新窗发「救援冷窗」直接带字续聊并自动归档本窗；想强行留原窗，再发一次自动放行。"
+                    )
+                return make_block_response(msg)
 
         # 1.4) 定期顺手给其他新变凉的高危旧窗派发 🧊 标题前缀静默打标（仅当本窗未同时派发归档时）
         if not parent_to_archive and idle_enabled:

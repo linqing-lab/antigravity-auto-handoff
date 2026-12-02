@@ -1,5 +1,5 @@
 {
   "name": "auto-handoff",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Antigravity 自动长窗监测、新窗自动带出上次完整回复、冷窗 🧊 侧边栏打标与 0-Token 扣费前秒拦、延迟安全归档插件，支持 Pro/5x/20x 三档一键预设。"
 }
