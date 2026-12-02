@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity 自动长窗监测 + 冷窗 0-Token 拦截 + 延迟安全归档 + 🧊 侧边栏打标守护钩子（PreInvocation + Stop）v1.2.4
+Antigravity 自动长窗监测 + 冷窗 0-Token 拦截 + 延迟安全归档 + 🧊 侧边栏打标守护钩子（PreInvocation + Stop）v1.2.5
 
 功能特性：
 1. PreInvocation（零打断护航 + 官方标准 0-Token 扣费前拦截）：
@@ -290,9 +290,10 @@ def handle_hook(payload: dict) -> dict:
         if state.get("handoff_done"):
             if state.get("handed_off_bypassed"):
                 return {}
-            handoff_user_step = int(state.get("handoff_last_user_step") or 0)
+            raw_handoff_step = state.get("handoff_last_user_step")
+            handoff_user_step = int(raw_handoff_step) if raw_handoff_step is not None else -1
             latest_user_step = read_latest_user_input_step(transcript_path)
-            if handoff_user_step > 0 and latest_user_step <= handoff_user_step:
+            if handoff_user_step >= 0 and latest_user_step >= 0 and latest_user_step <= handoff_user_step:
                 return {}
 
             new_cid = str(state.get("new_conversation_id") or "")
@@ -389,7 +390,7 @@ def handle_hook(payload: dict) -> dict:
             and ctx_tokens >= idle_min_tokens
         ):
             latest_user_step = read_latest_user_input_step(transcript_path)
-            is_system_wakeup = latest_user_step > 0 and latest_user_step <= step_idx
+            is_system_wakeup = latest_user_step >= 0 and latest_user_step <= step_idx
             prev_bypass_step = int(state.get("cold_block_bypass_step") or -1)
             prev_blocked_ts = parse_iso_timestamp(str(state.get("cold_block_blocked_at") or ""))
             cooldown_elapsed = (

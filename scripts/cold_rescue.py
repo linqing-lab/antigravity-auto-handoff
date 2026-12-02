@@ -474,19 +474,23 @@ def distill_conversation(
     else:
         lines.append("- （无助手可见回复记录）")
 
+    body_md = "\n".join(lines).strip()
     clean_pending = _clean_user_text(pending_input)
+    pending_block = ""
     if clean_pending:
-        lines.extend(
-            [
-                "",
-                "## 4. 用户刚发出的最新待办请求（请接棒后直接响应此请求！）",
-                clean_pending,
-            ]
+        pending_cap = min(max(int(max_total_chars * 0.25), 2000), 6000)
+        pending_block = (
+            "\n\n## 4. 用户刚发出的最新待办请求（请接棒后直接响应此请求！）\n"
+            + _clip_text(clean_pending, pending_cap)
         )
 
-    md_text = "\n".join(lines).strip()
-    if len(md_text) > max_total_chars:
-        md_text = md_text[:max_total_chars] + "\n\n...（超出字符预算的尾部内容已截断，完整原记录可点顶部旧窗回溯链接查阅）"
+    trunc_note = "\n\n...（超出字符预算的历史摘要尾部已截断，完整原记录可点顶部旧窗回溯链接查阅）"
+    if len(body_md) + len(pending_block) > max_total_chars:
+        # 优先保底第 4 节用户刚发出的最新请求，仅裁切前 1~3 节历史摘要
+        body_budget = max(max_total_chars - len(pending_block) - len(trunc_note), 1000)
+        body_md = body_md[:body_budget].rstrip() + trunc_note
+
+    md_text = (body_md + pending_block).strip()
 
     rescue_dir = get_rescue_dir()
     rescue_dir.mkdir(parents=True, exist_ok=True)

@@ -850,6 +850,131 @@ class AutoHandoffPluginTests(unittest.TestCase):
             else:
                 os.environ["AUTO_HANDOFF_DATA_DIR"] = old_env
 
+    def test_14_v125_deep_audit_fixes(self) -> None:
+        """回归验证 v1.2.5 深度审计 5 项修复：>256KB 长窗 USER_INPUT/PLANNER 回退、第4节保底、软警戒不误截断、安装保留配置与冷窗时长参数。"""
+        # 14A (Bug #1): >350KB 长日志中 USER_INPUT 位于开头（含 step_index=0 首轮）仍能精准命中，绝不被 256KB 截丢
+        big_dir = self.root / "big_conv" / ".system_generated" / "logs"
+        big_dir.mkdir(parents=True, exist_ok=True)
+        big_full = big_dir / "transcript_full.jsonl"
+        big_lines = [
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 0, "content": "首条任务"}, ensure_ascii=False),
+            json.dumps({"type": "GENERIC", "step_index": 1, "content": "X" * 340000}, ensure_ascii=False),
+            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 50, "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 250000, "output_tokens": 400, "timestamp": "2026-12-02T01:00:00Z"}, ensure_ascii=False),
+        ]
+        big_full.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        self.assertEqual(common.read_latest_user_input_step(str(big_full)), 0)
+
+        # 确认 step_index=0 的长窗被系统重启唤醒时 100% 识别为 system_wakeup 且同秒不击穿
+        run_manage(["preset", "20x"], self.data_dir)
+        p_big = {
+            "conversationId": "big-step0-conv",
+            "transcriptPath": str(big_full),
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "首条任务",
+        }
+        rb1 = run_hook(p_big, self.data_dir, "2026-12-02T03:00:00Z")
+        self.assertEqual(rb1.get("terminationBehavior"), "terminate")
+        self.assertIn("系统/后台唤醒", rb1["injectSteps"][0]["errorMessage"]["userMessage"])
+        rb2 = run_hook(p_big, self.data_dir, "2026-12-02T03:00:30Z")
+        self.assertEqual(rb2.get("terminationBehavior"), "terminate")
+
+        # 14B (Bug #2): 最新 PLANNER_RESPONSE 之后出现 >320KB 超大工具输出时，不返回 [] 失明
+        big_lines.append(json.dumps({"type": "GENERIC", "step_index": 51, "content": "Y" * 330000}, ensure_ascii=False))
+        big_full.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        recs = common.read_tail_planner_responses(str(big_full))
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[-1]["step_index"], 50)
+        self.assertEqual(recs[-1]["context_tokens"], 252400)
+
+        # 14C (Bug #3): 离线榨汁超过字符预算时，第 4 节用户最新请求 100% 完整保底不被截掉
+        import cold_rescue as cr_mod
+
+        old_env = os.environ.get("AUTO_HANDOFF_DATA_DIR")
+        os.environ["AUTO_HANDOFF_DATA_DIR"] = str(self.data_dir)
+        try:
+            huge_tp = self.root / "huge_distill.jsonl"
+            h_lines = [
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1, "content": "需求背景：" + "甲" * 3000}, ensure_ascii=False),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 260000, "output_tokens": 600, "content": "详细报告A：" + "乙" * 5000}, ensure_ascii=False),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 4, "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 265000, "output_tokens": 600, "content": "详细报告B：" + "丙" * 5000}, ensure_ascii=False),
+            ]
+            huge_tp.write_text("\n".join(h_lines) + "\n", encoding="utf-8")
+            dist = cr_mod.distill_conversation(
+                conv_id="huge-distill-001",
+                transcript_path=str(huge_tp),
+                pending_input="请立刻修复支付模块的并发锁死问题并补单测",
+                max_total_chars=6000,
+            )
+            dist_txt = pathlib.Path(dist["rescue_file"]).read_text(encoding="utf-8")
+            self.assertIn("## 4. 用户刚发出的最新待办请求", dist_txt)
+            self.assertIn("请立刻修复支付模块的并发锁死问题并补单测", dist_txt)
+        finally:
+            if old_env is None:
+                os.environ.pop("AUTO_HANDOFF_DATA_DIR", None)
+            else:
+                os.environ["AUTO_HANDOFF_DATA_DIR"] = old_env
+
+        # 14D (Bug #4): PreInvocation 软警戒提示条不应误截断其后的最新正式 AI 回复
+        soft_brain = self.root / "brain_v125"
+        soft_cid = "cccccccc-1111-2222-3333-444444444444"
+        soft_logs = soft_brain / soft_cid / ".system_generated" / "logs"
+        soft_logs.mkdir(parents=True, exist_ok=True)
+        soft_lines = [
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 1, "content": "第一问"}, ensure_ascii=False),
+            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "content": "第一轮旧答复"}, ensure_ascii=False),
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "step_index": 3, "content": "检查下有没有隐藏Bug"}, ensure_ascii=False),
+            json.dumps({"type": "SYSTEM_MESSAGE", "step_index": 4, "content": "<SYSTEM_MESSAGE>[AUTO-HANDOFF 软警戒提醒] 当前约 295K tokens...</SYSTEM_MESSAGE>"}, ensure_ascii=False),
+            json.dumps({"type": "PLANNER_RESPONSE", "step_index": 5, "content": "深度审计共找到 5 个隐藏 Bug，建议升级至 v1.2.5。"}, ensure_ascii=False),
+        ]
+        (soft_logs / "transcript_full.jsonl").write_text("\n".join(soft_lines) + "\n", encoding="utf-8")
+        (soft_logs / "transcript.jsonl").write_text("\n".join(soft_lines) + "\n", encoding="utf-8")
+        old_brain = os.environ.get("AUTO_HANDOFF_BRAIN_DIR")
+        os.environ["AUTO_HANDOFF_BRAIN_DIR"] = str(soft_brain)
+        try:
+            rep = common.read_last_substantive_reply(soft_cid, max_chars=6000)
+            self.assertEqual(rep["step_index"], 5)
+            self.assertIn("深度审计共找到 5 个隐藏 Bug", rep["text"])
+            self.assertNotIn("第一轮旧答复", rep["text"])
+        finally:
+            if old_brain is None:
+                os.environ.pop("AUTO_HANDOFF_BRAIN_DIR", None)
+            else:
+                os.environ["AUTO_HANDOFF_BRAIN_DIR"] = old_brain
+
+        # 14E (Bug #5): install.py --preset 升级默认保留已有自定义配置；manage_config 支持调整 cold_block 时长
+        r_cb = run_manage(["set", "--cold-block-gemini-min", "90", "--cold-block-claude-min", "20"], self.data_dir)
+        self.assertEqual(r_cb["config"]["idle_handoff"]["cold_block_min_idle_minutes"]["gemini"], 90)
+        self.assertEqual(r_cb["config"]["idle_handoff"]["cold_block_min_idle_minutes"]["claude"], 20)
+
+        fake_cfg_root = self.root / "fake_upgrade_preserve"
+        fake_data_dir = fake_cfg_root / "auto-handoff-data"
+        fake_data_dir.mkdir(parents=True, exist_ok=True)
+        custom_cfg = common.build_config_from_preset("20x")
+        custom_cfg["idle_handoff"]["cold_block_min_idle_minutes"]["gemini"] = 95
+        (fake_data_dir / "config.json").write_text(json.dumps(custom_cfg), encoding="utf-8")
+
+        p_up = subprocess.run(
+            [sys.executable, str(PLUGIN_DIR / "install.py"), "--preset", "pro", "--config-root", str(fake_cfg_root)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        self.assertEqual(p_up.returncode, 0, p_up.stdout + p_up.stderr)
+        kept_cfg = json.loads((fake_data_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(kept_cfg["idle_handoff"]["cold_block_min_idle_minutes"]["gemini"], 95, "未传 --force-config 时升级必须保留用户原有自定义配置")
+
+        p_force = subprocess.run(
+            [sys.executable, str(PLUGIN_DIR / "install.py"), "--preset", "pro", "--force-config", "--config-root", str(fake_cfg_root)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        self.assertEqual(p_force.returncode, 0, p_force.stdout + p_force.stderr)
+        overwritten_cfg = json.loads((fake_data_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(overwritten_cfg["preset"], "pro")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

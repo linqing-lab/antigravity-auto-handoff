@@ -229,7 +229,7 @@ def mark_state_done(
         state["old_title"] = strip_cold_prefix(old_title)
     if last_user_step is None:
         last_user_step = read_latest_user_input_step(find_transcript_path(old_conv_id))
-    state["handoff_last_user_step"] = int(last_user_step or 0)
+    state["handoff_last_user_step"] = int(last_user_step) if last_user_step is not None else -1
     state["handed_off_at"] = datetime.datetime.now().isoformat()
     state.pop("pending_idle_check", None)
     save_state(old_conv_id, state)

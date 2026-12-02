@@ -194,9 +194,9 @@ def main() -> int:
     )
 
     try:
-        plugin_ver = json.loads((SRC_ROOT / "plugin.json").read_text(encoding="utf-8")).get("version", "1.2.3")
+        plugin_ver = json.loads((SRC_ROOT / "plugin.json").read_text(encoding="utf-8")).get("version", "1.2.5")
     except Exception:
-        plugin_ver = "1.2.3"
+        plugin_ver = "1.2.5"
 
     print("============================================================")
     print(f"  Antigravity Auto-Handoff 插件一键安装程序 (v{plugin_ver})")
@@ -214,16 +214,16 @@ def main() -> int:
     # 2. 写入锁定本机 Python 路径的 hooks.json
     write_runtime_hooks_json(dst_root, python_exe)
 
-    # 3. 写入或保留用户 config.json
+    # 3. 写入或保留用户 config.json（仅首次安装或显式传入 --force-config 时覆写，升级绝不静默冲掉用户自定义配置）
     data_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = data_dir / "config.json"
-    if not cfg_path.exists() or args.force_config or args.preset:
+    if not cfg_path.exists() or args.force_config:
         cfg_obj = build_config_from_preset(preset)
         cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"[✓] 已写入配置预设 -> {cfg_path}")
     else:
         print(f"[i] 检测到已有配置文件，已保留你原有的个性化配置: {cfg_path}")
-        print("    （若想按刚选的预设覆盖，请加参数 --force-config 重新运行，或在对话里让 AI 切换档位）")
+        print("    （若想按所选预设覆盖，请加参数 --force-config 重新运行，或在对话里让 AI 切换档位）")
 
     # 4. 运行自检
     run_self_check(dst_root, data_dir, python_exe)

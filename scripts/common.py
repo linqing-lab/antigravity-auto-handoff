@@ -195,35 +195,84 @@ def strip_cold_prefix(title: str, prefix: str = "🧊 ") -> str:
     return s
 
 
-def read_latest_user_input_step(transcript_path: str) -> int:
-    """从 transcript.jsonl 尾部 256 KB 提取最后一条真实 USER_INPUT 的 step_index。"""
-    if not transcript_path:
-        return 0
-    p = pathlib.Path(transcript_path)
+def _scan_latest_user_input_step(p: pathlib.Path, tail_bytes: int | None) -> int:
+    """从指定 transcript 文件的尾部窗口（或全文件流式）扫描最后一条带 step_index 的真实 USER_INPUT。未找到返回 -1。"""
     if not p.exists() or not p.is_file():
-        return 0
-    latest_step = 0
+        return -1
+    latest_step = -1
     try:
         size = p.stat().st_size
-        with p.open("rb") as f:
-            if size > TAIL_READ_BYTES:
-                f.seek(size - TAIL_READ_BYTES)
+        if tail_bytes is not None and size > tail_bytes:
+            with p.open("rb") as f:
+                f.seek(size - tail_bytes)
                 f.readline()
-            chunk = f.read().decode("utf-8", errors="ignore")
-        for raw in chunk.splitlines():
-            if '"USER_INPUT"' not in raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except Exception:
-                continue
-            if obj.get("type") == "USER_INPUT" and str(obj.get("source") or "") != "SYSTEM":
-                step = int(obj.get("step_index") or 0)
-                if step >= latest_step:
-                    latest_step = step
+                chunk = f.read().decode("utf-8", errors="ignore")
+            lines_iter = chunk.splitlines()
+        else:
+            lines_iter = None
+
+        if lines_iter is not None:
+            for raw in lines_iter:
+                if '"USER_INPUT"' not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if obj.get("type") == "USER_INPUT" and str(obj.get("source") or "") != "SYSTEM":
+                    if obj.get("step_index") is not None:
+                        step = int(obj["step_index"])
+                        if step > latest_step:
+                            latest_step = step
+        else:
+            with p.open("r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    if '"USER_INPUT"' not in raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if obj.get("type") == "USER_INPUT" and str(obj.get("source") or "") != "SYSTEM":
+                        if obj.get("step_index") is not None:
+                            step = int(obj["step_index"])
+                            if step > latest_step:
+                                latest_step = step
     except Exception as e:
         log_line(f"read_latest_user_input_step error: {e}")
     return latest_step
+
+
+def read_latest_user_input_step(transcript_path: str) -> int:
+    """
+    提取最后一条带 step_index 的真实 USER_INPUT 步号（首条可为 0，未找到返回 -1）。
+    热路径先读尾部 256 KB（<1ms）；若长任务工具日志撑过 256 KB 导致未命中，
+    自动优先回退同目录紧凑版 transcript.jsonl，最后全文件流式兜底，杜绝长窗误丢 USER_INPUT。
+    """
+    if not transcript_path:
+        return -1
+    p = pathlib.Path(transcript_path)
+    step = _scan_latest_user_input_step(p, TAIL_READ_BYTES)
+    if step >= 0:
+        return step
+
+    # 若传入的是体积较大的 transcript_full.jsonl，优先回退同目录紧凑版 transcript.jsonl
+    compact_p = p.parent / "transcript.jsonl"
+    if p.name != "transcript.jsonl" and compact_p.exists() and compact_p.is_file():
+        step = _scan_latest_user_input_step(compact_p, TAIL_READ_BYTES)
+        if step >= 0:
+            return step
+        step = _scan_latest_user_input_step(compact_p, None)
+        if step >= 0:
+            return step
+
+    # 仅当原文件确实大于 256 KB 时才需全文件兜底扫一次
+    try:
+        if p.exists() and p.is_file() and p.stat().st_size > TAIL_READ_BYTES:
+            return _scan_latest_user_input_step(p, None)
+    except Exception:
+        pass
+    return -1
 
 
 def _write_json_atomic(path: pathlib.Path, obj: Any) -> None:
@@ -502,36 +551,37 @@ def is_transcript_subagent(transcript_path: str) -> bool | None:
     return None
 
 
-def read_tail_planner_responses(transcript_path: str) -> list[dict[str, Any]]:
-    """从 transcript.jsonl 尾部 256 KB 提取所有 PLANNER_RESPONSE 记录（按时间顺序）。"""
-    if not transcript_path:
-        return []
-    p = pathlib.Path(transcript_path)
+def _extract_planner_responses(p: pathlib.Path, tail_bytes: int | None) -> list[dict[str, Any]]:
+    """从指定文件的尾部窗口（或全文件流式）提取 PLANNER_RESPONSE 记录。"""
     if not p.exists() or not p.is_file():
         return []
     records: list[dict[str, Any]] = []
     try:
         size = p.stat().st_size
-        with p.open("rb") as f:
-            if size > TAIL_READ_BYTES:
-                f.seek(size - TAIL_READ_BYTES)
+        if tail_bytes is not None and size > tail_bytes:
+            with p.open("rb") as f:
+                f.seek(size - tail_bytes)
                 f.readline()  # 丢弃可能截断的首行
-            chunk = f.read().decode("utf-8", errors="ignore")
-        for raw in chunk.splitlines():
+                chunk = f.read().decode("utf-8", errors="ignore")
+            lines_src = chunk.splitlines()
+        else:
+            lines_src = None
+
+        def _parse_line(raw: str) -> None:
             if '"PLANNER_RESPONSE"' not in raw:
-                continue
+                return
             try:
                 obj = json.loads(raw)
             except Exception:
-                continue
+                return
             if obj.get("type") != "PLANNER_RESPONSE":
-                continue
+                return
             inp = int(obj.get("input_tokens") or 0)
             cr = int(obj.get("cache_read_tokens") or 0)
             out = int(obj.get("output_tokens") or 0)
             ctx = inp + cr + out
             if ctx <= 0:
-                continue
+                return
             records.append(
                 {
                     "input_tokens": inp,
@@ -544,9 +594,49 @@ def read_tail_planner_responses(transcript_path: str) -> list[dict[str, Any]]:
                     "timestamp": str(obj.get("timestamp") or obj.get("created_at") or ""),
                 }
             )
+
+        if lines_src is not None:
+            for raw in lines_src:
+                _parse_line(raw)
+        else:
+            with p.open("r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    _parse_line(raw)
     except Exception as e:
         log_line(f"read_tail_planner_responses error: {e}")
     return records
+
+
+def read_tail_planner_responses(transcript_path: str) -> list[dict[str, Any]]:
+    """
+    提取 transcript 中尾部最新的 PLANNER_RESPONSE 记录（按时间顺序）。
+    默认仅读末尾 256 KB 保持毫秒级开销；若单次超大工具输出（>256 KB）挤出尾部窗口，
+    自动回退紧凑版 transcript.jsonl 或渐进扩大至 1 MB / 4 MB / 全文件，杜绝监控失明。
+    """
+    if not transcript_path:
+        return []
+    p = pathlib.Path(transcript_path)
+    records = _extract_planner_responses(p, TAIL_READ_BYTES)
+    if records:
+        return records
+
+    compact_p = p.parent / "transcript.jsonl"
+    if p.name != "transcript.jsonl" and compact_p.exists() and compact_p.is_file():
+        for win in (TAIL_READ_BYTES, 1024 * 1024, None):
+            records = _extract_planner_responses(compact_p, win)
+            if records:
+                return records
+
+    try:
+        size = p.stat().st_size if (p.exists() and p.is_file()) else 0
+    except Exception:
+        size = 0
+    if size > TAIL_READ_BYTES:
+        for win in (1024 * 1024, 4 * 1024 * 1024, None):
+            records = _extract_planner_responses(p, win)
+            if records:
+                return records
+    return []
 
 
 def classify_model_family(model_name: str) -> tuple[str, str]:
@@ -665,11 +755,16 @@ def read_last_substantive_reply(
                 raw_u = "\n".join(str(x.get("text") if isinstance(x, dict) else x) for x in raw_u)
             last_user_text = str(raw_u)
 
+    # 1. 仅在 Stop 钩子真正发起交接指令处截断，绝不被 PreInvocation 的软警戒/冷窗/打标提示条误截断最新回复
+    stop_handoff_markers = (
+        "[AUTO-HANDOFF 硬红线已触发]",
+        "[AUTO-HANDOFF 冷窗防烧额已触发]",
+    )
     for i in range(len(entries) - 1, -1, -1):
         obj = entries[i]
         if str(obj.get("type") or "") == "SYSTEM_MESSAGE":
             c = str(obj.get("content") or "")
-            if "[AUTO-HANDOFF" in c and i > last_user_idx:
+            if any(m in c for m in stop_handoff_markers) and i > last_user_idx:
                 cutoff_idx = i
                 break
 

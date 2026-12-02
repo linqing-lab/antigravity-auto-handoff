@@ -53,6 +53,10 @@ def cmd_preset(name: str) -> int:
     new_cfg["mode"] = old_cfg.get("mode", "hybrid")
     if "include_last_reply" in old_cfg:
         new_cfg["include_last_reply"] = old_cfg["include_last_reply"]
+    if "last_reply_max_chars" in old_cfg:
+        new_cfg["last_reply_max_chars"] = old_cfg["last_reply_max_chars"]
+    if isinstance(old_cfg.get("idle_handoff"), dict) and "tag_cold_titles" in old_cfg["idle_handoff"]:
+        new_cfg["idle_handoff"]["tag_cold_titles"] = old_cfg["idle_handoff"]["tag_cold_titles"]
     path = save_config(new_cfg)
     print(
         json.dumps(
@@ -125,6 +129,14 @@ def cmd_set(args: argparse.Namespace) -> int:
         cfg["idle_handoff"]["min_idle_minutes"]["claude"] = int(args.idle_claude_min)
         cfg["preset"] = "custom"
         changed.append(f"idle.claude_min={args.idle_claude_min}")
+    if args.cold_block_gemini_min:
+        cfg["idle_handoff"]["cold_block_min_idle_minutes"]["gemini"] = int(args.cold_block_gemini_min)
+        cfg["preset"] = "custom"
+        changed.append(f"cold_block.gemini_min={args.cold_block_gemini_min}")
+    if args.cold_block_claude_min:
+        cfg["idle_handoff"]["cold_block_min_idle_minutes"]["claude"] = int(args.cold_block_claude_min)
+        cfg["preset"] = "custom"
+        changed.append(f"cold_block.claude_min={args.cold_block_claude_min}")
 
     path = save_config(cfg)
     print(
@@ -167,6 +179,8 @@ def main() -> int:
     p_set.add_argument("--include-last-reply", choices=["true", "false"])
     p_set.add_argument("--idle-gemini-min", type=int)
     p_set.add_argument("--idle-claude-min", type=int)
+    p_set.add_argument("--cold-block-gemini-min", type=int)
+    p_set.add_argument("--cold-block-claude-min", type=int)
 
     args = parser.parse_args()
     if args.cmd == "show":
